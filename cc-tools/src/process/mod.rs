@@ -322,13 +322,39 @@ fn has_msys_runtime(bash: &Path) -> bool {
 
 /// 验证 bash 可执行文件是否能正常运行（`--version` 检查）。
 fn verify_bash_executable(path: &Path) -> bool {
-    std::process::Command::new(path)
-        .arg("--version")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    probe_program_version(path, "--version", std::time::Duration::from_secs(2))
+        .is_some_and(|output| output.status.success())
+}
+
+/// 探测可执行文件版本，不继承调用方的 stdin，并限制总执行时间。
+///
+/// 探测运行在独立线程中，兼容同步的 `session/new` 调用点；`output_with_input_timeout`
+/// 在 Windows 上管理整个进程树，并限制根进程与管道排空时间。
+pub fn probe_program_version(
+    program: impl AsRef<std::ffi::OsStr>,
+    arg: &str,
+    timeout: std::time::Duration,
+) -> Option<std::process::Output> {
+    let mut command = std::process::Command::new(program);
+    command.arg(arg);
+    probe_command(command, timeout)
+}
+
+fn probe_command(
+    command: std::process::Command,
+    timeout: std::time::Duration,
+) -> Option<std::process::Output> {
+    let worker = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()?;
+        let command = tokio::process::Command::from(command);
+        runtime
+            .block_on(output_with_input_timeout(command, b"", timeout))
+            .ok()
+    });
+    worker.join().ok().flatten()
 }
 
 /// 用显式指定的 bash 可执行文件构造 `bash -c "<command> <args...>"`。

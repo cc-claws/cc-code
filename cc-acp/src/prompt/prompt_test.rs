@@ -590,6 +590,33 @@ fn test_git_bash_status_placeholder_replaced() {
     );
 }
 
+#[test]
+fn test_python_version_reads_stderr_and_returns_version_only() {
+    let output = test_python_output();
+    assert_eq!(
+        python_version_from_output(&output).as_deref(),
+        Some("3.12.10")
+    );
+}
+
+fn test_python_output() -> std::process::Output {
+    #[cfg(unix)]
+    let status = {
+        use std::os::unix::process::ExitStatusExt;
+        std::process::ExitStatus::from_raw(0)
+    };
+    #[cfg(windows)]
+    let status = {
+        use std::os::windows::process::ExitStatusExt;
+        std::process::ExitStatus::from_raw(0)
+    };
+    std::process::Output {
+        status,
+        stdout: Vec::new(),
+        stderr: b"Python 3.12.10\n".to_vec(),
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn test_windows_shell_syntax_instructions_included() {
