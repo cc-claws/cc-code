@@ -349,7 +349,7 @@ fn probe_command(
             .enable_all()
             .build()
             .ok()?;
-        let mut command = tokio::process::Command::from(command);
+        let command = tokio::process::Command::from(command);
         runtime
             .block_on(output_with_input_timeout(command, b"", timeout))
             .ok()
