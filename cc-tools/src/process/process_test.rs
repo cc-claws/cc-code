@@ -582,7 +582,7 @@ fn probe_pipe_holder_helper() {
             std::thread::sleep(std::time::Duration::from_secs(60));
         }
         Ok("exiting-pipe-holder") => {
-            let child = probe_child_helper_command();
+            let mut child = probe_child_helper_command();
             let _ = child.spawn().expect("启动持有管道的子进程");
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
