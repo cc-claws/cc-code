@@ -322,41 +322,39 @@ fn has_msys_runtime(bash: &Path) -> bool {
 
 /// 验证 bash 可执行文件是否能正常运行（`--version` 检查）。
 fn verify_bash_executable(path: &Path) -> bool {
-    let mut command = std::process::Command::new(path);
-    command.arg("--version");
-    run_probe(&mut command, std::time::Duration::from_secs(2))
+    probe_program_version(path, "--version", std::time::Duration::from_secs(2))
+        .is_some_and(|output| output.status.success())
 }
 
-/// 探测不得继承 ACP/TUI 输入流，也不能无限阻塞会话创建。
-fn run_probe(command: &mut std::process::Command, timeout: std::time::Duration) -> bool {
-    use std::time::{Duration, Instant};
+/// 探测可执行文件版本，不继承调用方的 stdin，并限制总执行时间。
+///
+/// 探测运行在独立线程中，兼容同步的 `session/new` 调用点；`output_with_input_timeout`
+/// 在 Windows 上管理整个进程树，并限制根进程与管道排空时间。
+pub fn probe_program_version(
+    program: impl AsRef<std::ffi::OsStr>,
+    arg: &str,
+    timeout: std::time::Duration,
+) -> Option<std::process::Output> {
+    let mut command = std::process::Command::new(program);
+    command.arg(arg);
+    probe_command(command, timeout)
+}
 
-    command
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
-    }
-    let Ok(mut child) = command.spawn() else {
-        return false;
-    };
-    let started = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
-            Ok(None) if started.elapsed() < timeout => {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return false;
-            }
-        }
-    }
+fn probe_command(
+    command: std::process::Command,
+    timeout: std::time::Duration,
+) -> Option<std::process::Output> {
+    let worker = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()?;
+        let mut command = tokio::process::Command::from(command);
+        runtime
+            .block_on(output_with_input_timeout(command, b"", timeout))
+            .ok()
+    });
+    worker.join().ok().flatten()
 }
 
 /// 用显式指定的 bash 可执行文件构造 `bash -c "<command> <args...>"`。

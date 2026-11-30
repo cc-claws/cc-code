@@ -33,6 +33,7 @@ ACP Client (IDE) → stdio → handle_initialize/session/new/load...
 | 请求取消 | 仅会话级 session/cancel，无单请求级 pending 追踪 |
 | 命令推送 | AvailableCommandsUpdate，在 session/new/load/resume 三个入口统一发送 |
 | 命令注册 | `session/command/mod.rs` 注册 7 个命令（compact/clear/rewind/init/recap/commit/review），`/recap` 由 `session/command/recap.rs` 拦截（Immediate 类型，直接执行不构建 agent） |
+| 会话构建探测 | `session/new` 的 Git Bash、Python 等版本探测不继承 ACP stdin；每次探测有 2 秒上限，超时后终止并回收进程树 |
 
 ## Issue 经验附录
 

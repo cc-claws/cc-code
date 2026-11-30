@@ -55,28 +55,30 @@ fn test_probe_stdin_is_eof() {
     // 即使调用方要求 pipe，探测也必须覆盖为 null，否则子进程等待输入。
     let mut command = probe_test_child("eof");
     command.stdin(std::process::Stdio::piped());
-    assert!(super::run_probe(
-        &mut command,
-        std::time::Duration::from_secs(5)
-    ));
+    let output =
+        super::probe_command(command, std::time::Duration::from_secs(5)).expect("探测应返回输出");
+    assert!(output.status.success());
 }
 
 #[test]
 fn test_probe_timeout_reaps_child() {
     let start = std::time::Instant::now();
-    assert!(!super::run_probe(
-        &mut probe_test_child("hang"),
+    assert!(super::probe_command(
+        probe_test_child("hang"),
         std::time::Duration::from_millis(100)
-    ));
+    )
+    .is_none());
     assert!(start.elapsed() < std::time::Duration::from_secs(5));
 }
 
 #[test]
 fn test_probe_rejects_failed_or_missing_executable() {
-    assert!(!super::run_probe(
-        &mut probe_test_child("fail"),
-        std::time::Duration::from_secs(5)
-    ));
+    assert!(
+        !super::probe_command(probe_test_child("fail"), std::time::Duration::from_secs(5))
+            .expect("失败进程仍应返回输出")
+            .status
+            .success()
+    );
     let dir = tempfile::tempdir().unwrap();
     assert!(!super::verify_bash_executable(
         &dir.path().join("missing-bash")

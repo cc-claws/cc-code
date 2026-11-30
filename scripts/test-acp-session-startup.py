@@ -25,6 +25,8 @@ def main():
             OPENAI_API_KEY="ci-startup-test-only",
             OPENAI_API_BASE="http://127.0.0.1:9/v1",
             OPENAI_MODEL="startup-test",
+            RUST_LOG="debug",
+            RUST_LOG_FILE=str(Path(directory) / "cc-acp.log"),
         )
         with tempfile.TemporaryFile() as stderr:
             process = subprocess.Popen(
@@ -89,6 +91,13 @@ def main():
                 process.stdin.close()
                 reader.join(timeout=5)
                 process.stdout.close()
+                log_path = Path(directory) / "cc-acp.log"
+                if log_path.exists():
+                    print("--- cc-acp debug log ---", file=sys.stderr)
+                    print(
+                        log_path.read_text(encoding="utf-8", errors="replace"),
+                        file=sys.stderr,
+                    )
 
 
 if __name__ == "__main__":

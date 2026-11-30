@@ -514,18 +514,13 @@ fn detect_python_version() -> String {
         &["python3", "python"]
     };
     for cmd in candidates {
-        if let Some(ver) = std::process::Command::new(cmd)
-            .arg("--version")
-            .output()
-            .ok()
-            .and_then(|out| {
-                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if s.is_empty() {
-                    None
-                } else {
-                    Some(s)
-                }
-            })
+        if let Some(ver) = cc_middlewares::process::probe_program_version(
+            cmd,
+            "--version",
+            std::time::Duration::from_secs(2),
+        )
+        .as_ref()
+        .and_then(python_version_from_output)
         {
             return ver;
         }
@@ -533,13 +528,27 @@ fn detect_python_version() -> String {
     "Not available".to_string()
 }
 
+fn python_version_from_output(output: &std::process::Output) -> Option<String> {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let text = if stdout.trim().is_empty() {
+        stderr
+    } else {
+        stdout
+    };
+    text.split_whitespace()
+        .find(|word| word.chars().next().is_some_and(|c| c.is_ascii_digit()))
+        .map(str::to_string)
+}
+
 fn os_version_string() -> String {
     #[cfg(target_os = "macos")]
     {
-        if let Ok(out) = std::process::Command::new("sw_vers")
-            .arg("-productVersion")
-            .output()
-        {
+        if let Some(out) = cc_middlewares::process::probe_program_version(
+            "sw_vers",
+            "-productVersion",
+            std::time::Duration::from_secs(2),
+        ) {
             let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
             if !v.is_empty() {
                 return format!("macOS {v}");
