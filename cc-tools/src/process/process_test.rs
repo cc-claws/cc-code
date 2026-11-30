@@ -545,6 +545,96 @@ async fn test_shell_command_missing_explicit_shell_does_not_execute() {
     );
 }
 
+fn probe_pipe_holder_command() -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "process::process_test::probe_pipe_holder_helper",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("CC_CODE_PROBE_TEST", "pipe-holder");
+    command
+}
+
+fn probe_exiting_pipe_holder_command() -> tokio::process::Command {
+    let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "process::process_test::probe_pipe_holder_helper",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("CC_CODE_PROBE_TEST", "exiting-pipe-holder");
+    command
+}
+
+#[test]
+#[ignore = "only run as an isolated subprocess by pipe timeout test"]
+fn probe_pipe_holder_helper() {
+    match std::env::var("CC_CODE_PROBE_TEST").as_deref() {
+        Ok("pipe-holder") => {
+            use std::io::Write;
+            print!("ready");
+            let _ = std::io::stdout().flush();
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
+        Ok("exiting-pipe-holder") => {
+            let child = probe_child_helper_command();
+            let _ = child.spawn().expect("启动持有管道的子进程");
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        _ => {}
+    }
+}
+
+fn probe_child_helper_command() -> std::process::Command {
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "process::process_test::probe_pipe_holder_helper",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("CC_CODE_PROBE_TEST", "pipe-holder");
+    command
+}
+
+#[tokio::test]
+async fn test_output_timeout_does_not_wait_for_inherited_pipe_holder() {
+    let started = std::time::Instant::now();
+    let result = super::output_with_input_timeout(
+        probe_pipe_holder_command(),
+        b"",
+        std::time::Duration::from_millis(100),
+    )
+    .await;
+    assert!(result.is_err(), "持有输出管道的子进程不应阻止超时");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "超时路径仍被管道读取拖住"
+    );
+}
+
+#[tokio::test]
+async fn test_output_eof_does_not_wait_for_inherited_pipe_holder() {
+    let started = std::time::Instant::now();
+    let result = super::output_with_input_timeout(
+        probe_exiting_pipe_holder_command(),
+        b"",
+        std::time::Duration::from_secs(5),
+    )
+    .await;
+    assert!(result.is_ok(), "根进程退出后应完成输出回收");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "根进程已退出，但输出回收被管道持有者拖住"
+    );
+}
+
 #[cfg(windows)]
 #[tokio::test]
 async fn test_shell_command_bash_prefix_without_bash_on_path() {

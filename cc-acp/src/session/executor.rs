@@ -824,17 +824,29 @@ pub async fn persist_runtime_snapshot(
     cwd: &str,
 ) {
     let id = id.to_string();
-    let branch = cc_middlewares::process::shell_command(
+    let mut branch_command = cc_middlewares::process::shell_command(
         "git",
         &["symbolic-ref", "--quiet", "--short", "HEAD"],
+    );
+    branch_command.current_dir(cwd);
+    tracing::debug!(thread_id = %id, cwd, "Probing branch for runtime snapshot");
+    let branch_started = std::time::Instant::now();
+    let branch = cc_middlewares::process::output_with_input_timeout(
+        branch_command,
+        b"",
+        std::time::Duration::from_secs(2),
     )
-    .current_dir(cwd)
-    .output()
     .await
     .ok()
     .filter(|output| output.status.success())
     .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
     .filter(|branch| !branch.is_empty());
+    tracing::debug!(
+        thread_id = %id,
+        branch = branch.as_deref().unwrap_or(""),
+        elapsed_ms = branch_started.elapsed().as_millis(),
+        "Finished branch probe for runtime snapshot"
+    );
     let reasoning_effort = match provider {
         LlmProvider::OpenAi { thinking, .. } | LlmProvider::Anthropic { thinking, .. } => thinking
             .as_ref()
