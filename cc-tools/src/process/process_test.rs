@@ -573,6 +573,7 @@ fn probe_exiting_pipe_holder_command() -> tokio::process::Command {
 
 #[test]
 #[ignore = "only run as an isolated subprocess by pipe timeout test"]
+#[allow(clippy::zombie_processes)]
 fn probe_pipe_holder_helper() {
     match std::env::var("CC_CODE_PROBE_TEST").as_deref() {
         Ok("pipe-holder") => {
