@@ -4,6 +4,14 @@ Perihelion Agent 版本变更记录。
 
 ---
 
+## v0.6.302 — 2026-11-30
+
+### Fixes
+
+- **Windows ACP 创建会话不再卡在 Git Bash 探测**：`session/new` 构建系统提示词时会运行 `bash --version`。原探测只隔离 stdout/stderr，stdin 默认继承；ACP 后台读取输入管道时，继承同一输入句柄的 Git Bash 启动会阻塞，而同步 `.status()` 没有超时。现探测显式使用空 stdin，在 Windows 隐藏检测窗口，并以 2 秒为单次探测上限，超时或等待失败后终止、回收检测子进程，返回不可用。正常探测仍按退出码判定，不改变用户 Bash 命令的输入方式或权限。新增空输入、超时、失败/缺失程序及 Windows ACP 待读管道回归测试；编译和测试由 GitHub Actions 执行，本机不编译。
+
+---
+
 ## v0.6.301 — 2026-11-25
 
 ### Fixes

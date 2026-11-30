@@ -153,3 +153,10 @@ ACP Client (IDE) → stdio → handle_initialize/session/new/load...
 ## 相关 Feature
 
 - → [tui.md](./tui.md) — ACP 与 TUI 共享 cc-acp 的 build_agent() Agent 构建入口
+
+
+## Windows 会话启动探测约束
+
+`session/new` 构建提示词时会检查 Git Bash 可用性。该探测不能继承 ACP 的 stdin：父进程已有待读操作时，Git Bash 初始化共享输入句柄会阻塞。`cc-tools/src/process/mod.rs` 的探测显式将三个标准流设为 null，并在 2 秒后终止、回收未退出的检测子进程。超时返回不可用，不调整用户命令的输入流或权限。
+
+最后更新：2026-11-30

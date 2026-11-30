@@ -7,6 +7,104 @@ use crate::process::{
 };
 use std::path::Path;
 
+fn probe_test_child(mode: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "process::process_test::probe_child_helper",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env("CC_CODE_PROBE_TEST", mode);
+    command
+}
+
+#[test]
+#[ignore = "only run as an isolated subprocess by probe tests"]
+fn probe_child_helper() {
+    use std::io::Read;
+    use std::time::Duration;
+
+    match std::env::var("CC_CODE_PROBE_TEST").unwrap().as_str() {
+        "eof" => {
+            assert_eq!(std::io::stdin().read(&mut [0_u8; 1]).unwrap(), 0);
+        }
+        "hang" => std::thread::sleep(Duration::from_secs(60)),
+        "fail" => panic!("simulate an invalid executable"),
+        #[cfg(windows)]
+        "pending-stdin" => {
+            // 模拟 ACP 的后台 ReadFile；父测试保持管道打开且不发送数据。
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                tx.send(()).unwrap();
+                let _ = std::io::stdin().read(&mut [0_u8; 1]);
+            });
+            rx.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            let bash = Path::new(r"C:\Program Files\Git\bin\bash.exe");
+            assert!(bash.is_file(), "Windows CI must have Git for Windows");
+            assert!(super::verify_bash_executable(bash));
+        }
+        mode => panic!("unknown probe test mode: {mode}"),
+    }
+}
+
+#[test]
+fn test_probe_stdin_is_eof() {
+    // 即使调用方要求 pipe，探测也必须覆盖为 null，否则子进程等待输入。
+    let mut command = probe_test_child("eof");
+    command.stdin(std::process::Stdio::piped());
+    assert!(super::run_probe(
+        &mut command,
+        std::time::Duration::from_secs(5)
+    ));
+}
+
+#[test]
+fn test_probe_timeout_reaps_child() {
+    let start = std::time::Instant::now();
+    assert!(!super::run_probe(
+        &mut probe_test_child("hang"),
+        std::time::Duration::from_millis(100)
+    ));
+    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+}
+
+#[test]
+fn test_probe_rejects_failed_or_missing_executable() {
+    assert!(!super::run_probe(
+        &mut probe_test_child("fail"),
+        std::time::Duration::from_secs(5)
+    ));
+    let dir = tempfile::tempdir().unwrap();
+    assert!(!super::verify_bash_executable(
+        &dir.path().join("missing-bash")
+    ));
+}
+
+#[cfg(windows)]
+#[test]
+fn test_bash_probe_with_pending_acp_stdin() {
+    let mut child = probe_test_child("pending-stdin")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let start = std::time::Instant::now();
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(status.success(), "Bash probe blocked on the ACP stdin pipe");
+            break;
+        }
+        if start.elapsed() > std::time::Duration::from_secs(10) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("Bash probe did not finish with an open ACP stdin pipe");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn test_rtk_rewrite_succeeded_accepts_exit_0_and_3_only() {
     use super::rtk_rewrite_succeeded;

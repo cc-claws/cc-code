@@ -322,13 +322,41 @@ fn has_msys_runtime(bash: &Path) -> bool {
 
 /// 验证 bash 可执行文件是否能正常运行（`--version` 检查）。
 fn verify_bash_executable(path: &Path) -> bool {
-    std::process::Command::new(path)
-        .arg("--version")
+    let mut command = std::process::Command::new(path);
+    command.arg("--version");
+    run_probe(&mut command, std::time::Duration::from_secs(2))
+}
+
+/// 探测不得继承 ACP/TUI 输入流，也不能无限阻塞会话创建。
+fn run_probe(command: &mut std::process::Command, timeout: std::time::Duration) -> bool {
+    use std::time::{Duration, Instant};
+
+    command
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    let Ok(mut child) = command.spawn() else {
+        return false;
+    };
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if started.elapsed() < timeout => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
 }
 
 /// 用显式指定的 bash 可执行文件构造 `bash -c "<command> <args...>"`。
