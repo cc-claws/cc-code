@@ -11,7 +11,7 @@ ACP（Agent Client Protocol）领域负责通过 stdio 传输为 IDE（如 Curso
 - 更新推送：AvailableCommandsUpdate、SessionNotification 事件流
 - 命令注册表：ACP 层命令由 `cc-acp/src/session/command/mod.rs` 统一注册，当前 7 个：`compact`/`clear`/`rewind`/`init`/`recap`/`commit`/`review`
 - Agent 构建复用：与 TUI 共享 cc-acp 的 build_agent() 构建入口
-- 自研扩展方法：session/append_history、session/set_model、session/update_config，及 session/list、session/fork 路由
+- 自研扩展方法：session/append_history、session/set_model、session/update_config，workspace/worktrees（列出仓库登记的 worktree）、workspace/worktree/create（创建并登记新 worktree），及 session/list、session/fork 路由
 
 ## 核心流程
 
