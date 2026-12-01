@@ -250,3 +250,76 @@ fn test_stdio_sink_keeps_final_tool_result() {
     assert_eq!(update["rawOutput"], "actual result");
     assert_eq!(update["status"], "completed");
 }
+
+// ── 子 agent 流式正文聚合 ────────────────────────────────────────────────────
+
+fn message_chunk(text: &str) -> SessionUpdate {
+    SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+        text,
+    ))))
+}
+
+fn thought_chunk(text: &str) -> SessionUpdate {
+    SessionUpdate::AgentThoughtChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+        text,
+    ))))
+}
+
+#[test]
+fn test_child_stream_buffer_accumulates_message_chunks_only() {
+    let mut buffer = ChildStreamBuffer::default();
+    buffer.capture("child", &[message_chunk("先读"), thought_chunk("内部推理")]);
+    buffer.capture("child", &[message_chunk("再写")]);
+    assert_eq!(
+        buffer.take("child").as_deref(),
+        Some("先读再写"),
+        "只聚合正文，思考不进入缓冲"
+    );
+}
+
+#[test]
+fn test_child_stream_buffer_take_clears_instance() {
+    let mut buffer = ChildStreamBuffer::default();
+    buffer.capture("child", &[message_chunk("内容")]);
+    assert_eq!(buffer.take("child").as_deref(), Some("内容"));
+    assert_eq!(buffer.take("child"), None, "取出后该实例应清空");
+}
+
+#[test]
+fn test_child_stream_buffer_ignores_blank_text() {
+    let mut buffer = ChildStreamBuffer::default();
+    buffer.capture("child", &[message_chunk("   ")]);
+    assert_eq!(buffer.take("child"), None, "空白正文不单独成消息");
+}
+
+#[test]
+fn test_child_stream_buffer_take_all_sorts_instances() {
+    let mut buffer = ChildStreamBuffer::default();
+    buffer.capture("beta", &[message_chunk("B")]);
+    buffer.capture("alpha", &[message_chunk("A")]);
+    assert_eq!(
+        buffer.take_all(),
+        vec!["A".to_string(), "B".to_string()],
+        "多实例按标识排序，输出顺序稳定"
+    );
+}
+
+#[test]
+fn test_stdio_child_text_chunk_carries_source_agent_id() {
+    let event = ExecutorEvent::SubagentEvent {
+        source_agent_id: "child".into(),
+        event: Box::new(ExecutorEvent::TextChunk {
+            message_id: MessageId::new(),
+            chunk: "子 agent 正文".into(),
+            source_agent_id: None,
+        }),
+    };
+    let mapped = map_stdio_event(&event, 200_000);
+    assert_eq!(mapped.len(), 1, "子 Agent 正文仍需映射后再聚合");
+    assert_eq!(
+        mapped[0].source_agent_id.as_deref(),
+        Some("child"),
+        "聚合拦截依赖 source_agent_id"
+    );
+    assert!(!mapped[0].updates.is_empty());
+}
