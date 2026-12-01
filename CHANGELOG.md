@@ -4,6 +4,14 @@ Perihelion Agent 版本变更记录。
 
 ---
 
+## v0.6.303 — 2026-12-01
+
+### Fixes
+
+- **stdio 路径聚合子 Agent 流式输出，界面不再断断续续（#1123, #1124）**：通过 ACP stdio 客户端（非 TUI）使用时，子 Agent 的流式正文与主 Agent 的消息互相穿插——同一段话被切成碎片、顺序错乱；子 Agent 跨 turn 继续输出时，客户端还会反复发起新的续接轮次，表现为「一段、停顿、又一段」。根因是 `StdioEventSink` 把子 Agent 的每个 `agent_message_chunk` 直接下发，来源身份放在 `_peri.sourceAgentId` 私有字段：TUI 认识该字段并路由到独立子视口，stdio 客户端不认识，所有流汇入同一条消息流。现 `cc-acp/src/session/event_sink.rs` 新增 `ChildStreamBuffer`，按 `sourceAgentId` 聚合子 Agent 的 `AgentMessageChunk` 正文；`push_event` 拦截所有带 `source_agent_id` 的映射事件不再逐条下发，子 Agent 的思考与工具调用一并丢弃以免污染主消息流；收到 lifecycle `stopped` 时按 `instanceId` 把该子 Agent 的正文作为一条消息发出，`push_done` 兜底清空取消/异常路径的残留缓冲。仅影响 stdio 路径，TUI 走 `TransportEventSink` 行为不变；子 Agent 的过程文本不再实时可见，改为收尾时的单条消息。验证：`cargo test -p cc-acp --lib event_sink` 13 项全过（含新增聚合、清空、空白过滤、多实例排序与 `source_agent_id` 传递 5 项），`cargo clippy -p cc-acp --all-targets -- -D warnings` 无告警，`rustfmt --check` 通过，PR 的三平台 Build 与 Rustfmt CI 全绿。**未覆盖**：客户端时间线的实际显示效果与跨 turn 续接行为待真实环境验收。
+
+---
+
 ## v0.6.302 — 2026-11-30
 
 ### Fixes
