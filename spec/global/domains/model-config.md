@@ -48,6 +48,19 @@
 
 ## Feature 附录
 
+### feature_20261123_F001_opencode-go-session-header
+
+**摘要:** base URL 指向 OpenCode Go 网关时注入会话头并切换鉴权方式，解决请求被网关 400 拒绝
+**关键决策:**
+
+- 网关按会话路由并聚合 prompt cache，缺 `x-opencode-session` 直接 400（`Request is missing x-opencode-session and cannot be routed efficiently`）；`cc-agent/src/llm/mod.rs` 新增 `apply_opencode_session_header()`，按 ACP 会话 ID 注入该头，跨轮次稳定
+- **不按 host 过滤**：base URL 可能经自建中转指向 OpenCode，过滤会漏发；对不识别该头的 provider，它只是被忽略的额外请求头，与既有 `x-session-id` / `metadata.session_id` 的无过滤透传策略一致
+- `cc-agent/src/llm/url_util.rs` 新增 `is_opencode_endpoint()`，按 host 判定 `opencode.ai` / `*.opencode.ai`（`opencode.ai.evil.com` 伪造反例不命中）
+- Anthropic 端点对 OpenCode 改用 `bearer_auth` 并保留 `x-api-key`；OpenAI 非流式（`invoke.rs`）与流式（`stream.rs`）路径均注入会话头
+- `build_reqwest_client()` 显式声明 `User-Agent: cc-code/<版本>`，避免被网关判定为通用 SDK 流量
+
+**归档日期:** 2026-11-23
+
 ### feature_20261103_F001_base-url-normalization
 
 **摘要:** LLM baseUrl 自动容错清洗与友好错误提示
@@ -92,5 +105,5 @@
 ## 相关 Feature
 
 ---
-*最后更新: 2026-11-03 — LLM baseUrl 自动容错清洗与友好错误提示（feature_20261103_F001_base-url-normalization）；此前: 2026-09-28 — fable 第四档模型别名（feature_20260924_F001_fable-fourth-alias）*
+*最后更新: 2026-11-23 — OpenCode Go 网关会话头与鉴权（feature_20261123_F001_opencode-go-session-header）；此前: 2026-11-03 — LLM baseUrl 自动容错清洗与友好错误提示（feature_20261103_F001_base-url-normalization）；此前: 2026-09-28 — fable 第四档模型别名（feature_20260924_F001_fable-fourth-alias）*
 
