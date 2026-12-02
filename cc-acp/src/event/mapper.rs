@@ -154,8 +154,8 @@ pub fn map_event(event: &ExecutorEvent, context_window: u32) -> Vec<MappedEvent>
             // 标准 ACP：`locations` 是客户端把该调用归属到某个文件的唯一依据。
             // 缺它时，T3 等客户端只能拿到 rawOutput 摘要文本，无法定位文件。
             if let Some(path) = file_change_path(name, input) {
-                tool_call =
-                    tool_call.locations(vec![ToolCallLocation::new(std::path::PathBuf::from(path))]);
+                tool_call = tool_call
+                    .locations(vec![ToolCallLocation::new(std::path::PathBuf::from(path))]);
             }
             if let Some(snapshot) = file_snapshot {
                 tool_call = tool_call.meta(serde_json::Map::from_iter([(
