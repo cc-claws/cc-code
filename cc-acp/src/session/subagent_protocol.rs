@@ -52,10 +52,54 @@ pub fn session_update_payload(
     source_agent_id: Option<&str>,
 ) -> Result<Value, serde_json::Error> {
     let mut payload = json!({ "sessionId": session_id, "update": serde_json::to_value(update)? });
+    if let Some(obj) = payload.get_mut("update").and_then(Value::as_object_mut) {
+        inject_tool_name(obj);
+    }
     if let Some(source) = source_agent_id {
         payload["_peri"] = source_metadata(source);
     }
     Ok(payload)
+}
+
+/// 面向**外部 ACP 客户端**（T3 / Zed 等 stdio 场景）的 payload。
+///
+/// 与 [`session_update_payload`] 的唯一差别是多做一层形状归一：外部客户端按自己
+/// 的解析规则读 `rawOutput` / `rawInput`，需要把我们的文本转成它们认识的结构。
+/// **本地 TUI 不经过这里**——TUI 有自己的渲染逻辑，直接消费原始字段；在共用
+/// 函数里改形状会让 TUI 把结构化对象当成结果显示出来。
+pub fn client_session_update_payload(
+    session_id: &str,
+    update: &agent_client_protocol::schema::SessionUpdate,
+    source_agent_id: Option<&str>,
+) -> Result<Value, serde_json::Error> {
+    let mut payload = session_update_payload(session_id, update, source_agent_id)?;
+    if let Some(obj) = payload.get_mut("update").and_then(Value::as_object_mut) {
+        normalize_tool_payload(obj);
+    }
+    Ok(payload)
+}
+
+/// 补发工具的**程序名** `name`。
+///
+/// ACP 的 `ToolCall.name` 是 spec 未定稿（UNSTABLE）的可选字段，我们依赖的
+/// `agent-client-protocol-schema` 0.12 结构里没有它，序列化时不会出现；而客户端
+/// 判断工具语义时读的正是它而不是 `title`。典型后果：T3 用
+/// `tool.data.name === "Agent"` 识别子 agent，缺 `name` 就识别不出来，Agent 退化成
+/// 普通工具卡片。`title` 在我们的映射里始终是工具名，直接复用它。
+fn inject_tool_name(update: &mut serde_json::Map<String, Value>) {
+    let kind = update
+        .get("sessionUpdate")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if kind != "tool_call" && kind != "tool_call_update" {
+        return;
+    }
+    if update.contains_key("name") {
+        return;
+    }
+    if let Some(title) = update.get("title").and_then(Value::as_str) {
+        update.insert("name".to_string(), Value::String(title.to_string()));
+    }
 }
 
 /// Lifecycle notifications have one authoritative route; never also send the raw event.
@@ -179,3 +223,97 @@ pub fn enqueue_message(
 #[cfg(test)]
 #[path = "subagent_protocol_test.rs"]
 mod tests;
+
+/// 按工具类型把出站字段调整成客户端能解析的形状。
+///
+/// 只改 ACP 报文字段，工具本身对 TUI 的输出不受影响（TUI 走 `peri/agent_event`）。
+fn normalize_tool_payload(update: &mut serde_json::Map<String, Value>) {
+    let name = update
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    match name.as_str() {
+        // 上下文行的 `path:12-: text` 不匹配客户端的任何行格式，会让整段结果解析失败、
+        // 退化成纯文本；抹掉分隔符后与匹配行同形，客户端仍能拿到文件与行号。
+        "Grep" => {
+            if let Some(Value::String(text)) = update.get_mut("rawOutput") {
+                *text = flatten_grep_context_lines(text);
+            }
+        }
+        // 纯文本结果拿不到退出码，客户端只能显示一条无状态的命令卡片。
+        // 转成 {type:"bash", output, exitCode} 后失败命令才有退出码徽标。
+        "Bash" => {
+            if let Some(Value::String(text)) = update.get_mut("rawOutput") {
+                let (output, exit_code) = split_bash_output(text);
+                *update.get_mut("rawOutput").expect("刚取过可变引用") = json!({
+                    "type": "bash",
+                    "output": output,
+                    "exitCode": exit_code,
+                });
+            }
+        }
+        // 客户端只在 rawInput.variant 或 rawOutput.action 上识别"这是网搜"。
+        // 补一个 variant，query 才会被当成查询词而不是结果 URL。
+        "WebSearch" => {
+            if let Some(Value::Object(input)) = update.get_mut("rawInput") {
+                input
+                    .entry("variant".to_string())
+                    .or_insert_with(|| json!("web_search"));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 把 Grep 的上下文行 `path:12-: text` / `path:12+: text` 归一成 `path:12: text`。
+fn flatten_grep_context_lines(text: &str) -> String {
+    text.lines()
+        .map(|line| {
+            // 形如 `<path>:<line><sep>: <content>`，sep 为 '-' 或 '+'。
+            let Some(idx) = line.rfind(": ") else {
+                return line.to_string();
+            };
+            let (head, tail) = line.split_at(idx);
+            let Some(stripped) = head.strip_suffix('-').or_else(|| head.strip_suffix('+')) else {
+                return line.to_string();
+            };
+            // 冒号后必须是纯数字行号，避免误伤正文里恰好以 - / + 结尾的内容。
+            let is_line_number = stripped
+                .rsplit(':')
+                .next()
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+            if is_line_number {
+                format!("{stripped}{tail}")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// 从 Bash 结果文本里拆出输出与退出码。
+///
+/// 约定来自 `cc_tools::bash::format_command_output`：非零时末尾追加
+/// `[Exit code: N]`；零且无输出时整体是 `[Command completed with exit code N]`；
+/// 其余情况视为成功。
+fn split_bash_output(text: &str) -> (String, i32) {
+    const MARKER: &str = "\n[Exit code: ";
+    if let Some(pos) = text.rfind(MARKER) {
+        if let Some(num) = text[pos + MARKER.len()..].strip_suffix(']') {
+            if let Ok(code) = num.trim().parse::<i32>() {
+                return (text[..pos].to_string(), code);
+            }
+        }
+    }
+    const EMPTY_MARKER: &str = "[Command completed with exit code ";
+    if let Some(rest) = text.strip_prefix(EMPTY_MARKER) {
+        if let Some(num) = rest.strip_suffix(']') {
+            if let Ok(code) = num.trim().parse::<i32>() {
+                return (String::new(), code);
+            }
+        }
+    }
+    (text.to_string(), 0)
+}

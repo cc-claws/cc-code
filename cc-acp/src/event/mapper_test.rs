@@ -381,7 +381,9 @@ fn test_tool_start_infer_tool_kind_variants() {
         ("Grep", ToolKind::Search),
         ("Glob", ToolKind::Search),
         ("WebFetch", ToolKind::Fetch),
-        ("WebSearch", ToolKind::Fetch),
+        // WebSearch 从 Fetch 改为 Search：客户端只在 search 分支把 query 当查询词，
+        // 走 fetch 会把它当成结果 URL 渲染成伪链接。
+        ("WebSearch", ToolKind::Search),
         ("mcp__server__tool", ToolKind::Other),
     ];
     for (name, expected_kind) in cases {

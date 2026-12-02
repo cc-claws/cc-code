@@ -322,11 +322,14 @@ pub(crate) fn infer_tool_kind(name: &str) -> ToolKind {
         "Read" => ToolKind::Read,
         "Write" | "Edit" => ToolKind::Edit,
         "Bash" => ToolKind::Execute,
-        // 子 agent 本身不是文件改动（没有路径），但会执行任务并可能改文件：
-        // 映射成 Execute 让审批策略走「非只读、需询问」分支，而不是降到 other。
-        "Agent" | "Task" => ToolKind::Execute,
         "Grep" | "Glob" => ToolKind::Search,
-        "WebFetch" | "WebSearch" => ToolKind::Fetch,
+        // WebSearch 必须是 search 而不是 fetch：客户端在 search 分支才走
+        // `acpBackendWebSearch`，把 query 渲染成查询词与来源；走 fetch 会把
+        // query 当成结果 URL，画出指向搜索词的伪链接。
+        "WebSearch" => ToolKind::Search,
+        "WebFetch" => ToolKind::Fetch,
+        // Agent/Task 落到 Other：客户端靠 `name` 识别子会话
+        // （见 session::subagent_protocol::inject_tool_name），不依赖 kind。
         _ => ToolKind::Other,
     }
 }

@@ -17,8 +17,8 @@ use super::child_session::{
     lifecycle_state, reroute_to_child, subagent_update, ChildSessionRegistry,
 };
 use super::subagent_protocol::{
-    enrich_lifecycle, lifecycle_payload, session_update_payload, PeriAgentNotification,
-    RoutedSessionNotification, SubagentLifecycleNotification,
+    client_session_update_payload, enrich_lifecycle, lifecycle_payload, session_update_payload,
+    PeriAgentNotification, RoutedSessionNotification, SubagentLifecycleNotification,
 };
 use crate::{event::map_event, transport::AcpTransport};
 
@@ -405,15 +405,18 @@ impl EventSink for StdioEventSink {
                 continue;
             }
             for update in m.updates {
-                let payload =
-                    match session_update_payload(session_id, &update, m.source_agent_id.as_deref())
-                    {
-                        Ok(payload) => payload,
-                        Err(e) => {
-                            error!(error = %e, "StdioEventSink: serialize update failed");
-                            continue;
-                        }
-                    };
+                // stdio 面向外部客户端，需要形状归一（TUI 不走这里）。
+                let payload = match client_session_update_payload(
+                    session_id,
+                    &update,
+                    m.source_agent_id.as_deref(),
+                ) {
+                    Ok(payload) => payload,
+                    Err(e) => {
+                        error!(error = %e, "StdioEventSink: serialize update failed");
+                        continue;
+                    }
+                };
                 if let Err(e) = self
                     .cx
                     .send_notification(RoutedSessionNotification(payload))
