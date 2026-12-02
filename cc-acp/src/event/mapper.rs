@@ -322,17 +322,14 @@ pub(crate) fn infer_tool_kind(name: &str) -> ToolKind {
         "Read" => ToolKind::Read,
         "Write" | "Edit" => ToolKind::Edit,
         "Bash" => ToolKind::Execute,
-        // Grep 的输出是 `path:line:text`，客户端按 file_search 解析成逐行结果。
-        "Grep" => ToolKind::Search,
+        "Grep" | "Glob" => ToolKind::Search,
         // WebSearch 必须是 search 而不是 fetch：客户端在 search 分支才走
-        // `acpBackendWebSearch`，把 query 渲染成查询词和来源；走 fetch 会把
+        // `acpBackendWebSearch`，把 query 渲染成查询词与来源；走 fetch 会把
         // query 当成结果 URL，画出指向搜索词的伪链接。
         "WebSearch" => ToolKind::Search,
         "WebFetch" => ToolKind::Fetch,
-        // Glob 输出的是文件清单而非匹配行，任何"搜索结果"解析都会失败并退化成
-        // 单条 preview；用 Other 让客户端按通用工具卡片原样展示更准确。
-        // Agent/Task 同理落到 Other：客户端靠 `name` 识别子会话（见
-        // session::subagent_protocol::inject_tool_name），不依赖 kind。
+        // Agent/Task 落到 Other：客户端靠 `name` 识别子会话
+        // （见 session::subagent_protocol::inject_tool_name），不依赖 kind。
         _ => ToolKind::Other,
     }
 }
