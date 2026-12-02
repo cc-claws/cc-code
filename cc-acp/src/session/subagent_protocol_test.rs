@@ -243,3 +243,100 @@ fn test_name_falls_back_to_title_when_schema_drops_it() {
         "schema 丢弃入站 name 后，应从 title 补回工具名"
     );
 }
+
+// ── 出站形状归一 ────────────────────────────────────────────────────────────
+
+fn payload_with(name: &str, raw_input: Value, raw_output: Option<Value>) -> Value {
+    let mut update = json!({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "call-1",
+        "title": name,
+        "status": "completed",
+        "rawInput": raw_input,
+    });
+    if let Some(output) = raw_output {
+        update["rawOutput"] = output;
+    }
+    let parsed: agent_client_protocol::schema::SessionUpdate =
+        serde_json::from_value(update).expect("update 应可反序列化");
+    session_update_payload("sess-1", &parsed, None).expect("payload 应可构造")
+}
+
+#[test]
+fn test_grep_context_lines_flattened_for_client_parsing() {
+    let output = "src/a.ts:12: hit\nsrc/a.ts:13-: before\nsrc/a.ts:14+: after";
+    let payload = payload_with("Grep", json!({"pattern": "hit"}), Some(json!(output)));
+    let text = payload["update"]["rawOutput"]
+        .as_str()
+        .expect("Grep 结果仍是文本");
+    assert_eq!(
+        text, "src/a.ts:12: hit\nsrc/a.ts:13: before\nsrc/a.ts:14: after",
+        "上下文行必须与匹配行同形，否则客户端解析整段失败"
+    );
+}
+
+#[test]
+fn test_grep_non_context_lines_untouched() {
+    for output in [
+        "src/a.ts:12: a - dash",
+        "plain text without colon",
+        r"C:\dir\file.ts:7: windows path",
+    ] {
+        let payload = payload_with("Grep", json!({"pattern": "x"}), Some(json!(output)));
+        assert_eq!(
+            payload["update"]["rawOutput"].as_str(),
+            Some(output),
+            "不该改动的行保持原样: {output}"
+        );
+    }
+}
+
+#[test]
+fn test_bash_output_becomes_structured_with_exit_code() {
+    let payload = payload_with(
+        "Bash",
+        json!({"command": "false"}),
+        Some(json!("[stderr]\nboom\n[Exit code: 1]")),
+    );
+    let output = &payload["update"]["rawOutput"];
+    assert_eq!(output["type"], "bash");
+    assert_eq!(output["exitCode"], 1);
+    assert_eq!(output["output"], "[stderr]\nboom");
+}
+
+#[test]
+fn test_bash_success_and_empty_output() {
+    let ok = payload_with("Bash", json!({"command": "ls"}), Some(json!("a\nb")));
+    assert_eq!(ok["update"]["rawOutput"]["exitCode"], 0);
+    assert_eq!(ok["update"]["rawOutput"]["output"], "a\nb");
+
+    let empty = payload_with(
+        "Bash",
+        json!({"command": "true"}),
+        Some(json!("[Command completed with exit code 0]")),
+    );
+    assert_eq!(empty["update"]["rawOutput"]["exitCode"], 0);
+    assert_eq!(empty["update"]["rawOutput"]["output"], "");
+}
+
+#[test]
+fn test_web_search_gets_variant_so_query_is_not_a_url() {
+    let payload = payload_with("WebSearch", json!({"query": "武汉天气"}), None);
+    assert_eq!(
+        payload["update"]["rawInput"]["variant"], "web_search",
+        "客户端据此走网搜分支，不会把 query 当结果 URL"
+    );
+    assert_eq!(
+        payload["update"]["rawInput"]["query"], "武汉天气",
+        "原参数保留"
+    );
+}
+
+#[test]
+fn test_non_web_tools_do_not_gain_variant() {
+    let payload = payload_with("Grep", json!({"pattern": "x"}), Some(json!("a:1: b")));
+    assert!(
+        payload["update"]["rawInput"].get("variant").is_none(),
+        "给 Grep 加 variant 会让它被误判成网搜"
+    );
+}

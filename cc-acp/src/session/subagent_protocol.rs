@@ -54,6 +54,7 @@ pub fn session_update_payload(
     let mut payload = json!({ "sessionId": session_id, "update": serde_json::to_value(update)? });
     if let Some(obj) = payload.get_mut("update").and_then(Value::as_object_mut) {
         inject_tool_name(obj);
+        normalize_tool_payload(obj);
     }
     if let Some(source) = source_agent_id {
         payload["_peri"] = source_metadata(source);
@@ -205,3 +206,97 @@ pub fn enqueue_message(
 #[cfg(test)]
 #[path = "subagent_protocol_test.rs"]
 mod tests;
+
+/// 按工具类型把出站字段调整成客户端能解析的形状。
+///
+/// 只改 ACP 报文字段，工具本身对 TUI 的输出不受影响（TUI 走 `peri/agent_event`）。
+fn normalize_tool_payload(update: &mut serde_json::Map<String, Value>) {
+    let name = update
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    match name.as_str() {
+        // 上下文行的 `path:12-: text` 不匹配客户端的任何行格式，会让整段结果解析失败、
+        // 退化成纯文本；抹掉分隔符后与匹配行同形，客户端仍能拿到文件与行号。
+        "Grep" => {
+            if let Some(Value::String(text)) = update.get_mut("rawOutput") {
+                *text = flatten_grep_context_lines(text);
+            }
+        }
+        // 纯文本结果拿不到退出码，客户端只能显示一条无状态的命令卡片。
+        // 转成 {type:"bash", output, exitCode} 后失败命令才有退出码徽标。
+        "Bash" => {
+            if let Some(Value::String(text)) = update.get_mut("rawOutput") {
+                let (output, exit_code) = split_bash_output(text);
+                *update.get_mut("rawOutput").expect("刚取过可变引用") = json!({
+                    "type": "bash",
+                    "output": output,
+                    "exitCode": exit_code,
+                });
+            }
+        }
+        // 客户端只在 rawInput.variant 或 rawOutput.action 上识别"这是网搜"。
+        // 补一个 variant，query 才会被当成查询词而不是结果 URL。
+        "WebSearch" => {
+            if let Some(Value::Object(input)) = update.get_mut("rawInput") {
+                input
+                    .entry("variant".to_string())
+                    .or_insert_with(|| json!("web_search"));
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 把 Grep 的上下文行 `path:12-: text` / `path:12+: text` 归一成 `path:12: text`。
+fn flatten_grep_context_lines(text: &str) -> String {
+    text.lines()
+        .map(|line| {
+            // 形如 `<path>:<line><sep>: <content>`，sep 为 '-' 或 '+'。
+            let Some(idx) = line.rfind(": ") else {
+                return line.to_string();
+            };
+            let (head, tail) = line.split_at(idx);
+            let Some(stripped) = head.strip_suffix('-').or_else(|| head.strip_suffix('+')) else {
+                return line.to_string();
+            };
+            // 冒号后必须是纯数字行号，避免误伤正文里恰好以 - / + 结尾的内容。
+            let is_line_number = stripped
+                .rsplit(':')
+                .next()
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+            if is_line_number {
+                format!("{stripped}{tail}")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// 从 Bash 结果文本里拆出输出与退出码。
+///
+/// 约定来自 `cc_tools::bash::format_command_output`：非零时末尾追加
+/// `[Exit code: N]`；零且无输出时整体是 `[Command completed with exit code N]`；
+/// 其余情况视为成功。
+fn split_bash_output(text: &str) -> (String, i32) {
+    const MARKER: &str = "\n[Exit code: ";
+    if let Some(pos) = text.rfind(MARKER) {
+        if let Some(num) = text[pos + MARKER.len()..].strip_suffix(']') {
+            if let Ok(code) = num.trim().parse::<i32>() {
+                return (text[..pos].to_string(), code);
+            }
+        }
+    }
+    const EMPTY_MARKER: &str = "[Command completed with exit code ";
+    if let Some(rest) = text.strip_prefix(EMPTY_MARKER) {
+        if let Some(num) = rest.strip_suffix(']') {
+            if let Ok(code) = num.trim().parse::<i32>() {
+                return (String::new(), code);
+            }
+        }
+    }
+    (text.to_string(), 0)
+}
