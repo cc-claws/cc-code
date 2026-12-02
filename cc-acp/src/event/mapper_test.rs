@@ -642,7 +642,10 @@ fn test_llm_call_start_produces_no_output() {
 
 /// 写一个临时文件并返回路径；测试结束不清理（系统临时目录）。
 fn temp_file(name: &str, content: &str) -> std::path::PathBuf {
-    let path = std::env::temp_dir().join(format!("peri-acp-diff-{name}-{}", MessageId::new()));
+    // MessageId 没有 Display 实现，用进程内计数保证文件名唯一。
+    static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("peri-acp-diff-{name}-{seq}.txt"));
     std::fs::write(&path, content).expect("临时文件应可写");
     path
 }
