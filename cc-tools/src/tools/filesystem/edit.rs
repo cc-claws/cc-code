@@ -167,11 +167,11 @@ impl BaseTool for EditFileTool {
         }
     }
 
-    /// Batch 形态下在执行前抓取旧内容，供 TUI 生成全文 diff。
-    /// 单编辑路径返回 None，继续走原有的「从最终内容反推」逻辑。
+    /// 执行前抓取旧内容，供展示层生成全文 diff。
+    ///
+    /// 单编辑路径同样需要快照：ACP 客户端（T3/Zed）只能靠 `oldText` 画出删除行，
+    /// 而工具结果里只有 "Added 1 line to ..." 这类摘要，无法反推原文。
     fn file_snapshot(&self, input: &Value) -> Option<FileSnapshot> {
-        // 单编辑路径不走快照（保留原有反推 diff 逻辑）。
-        input.get("edits")?;
         let path = input["file_path"]
             .as_str()
             .or_else(|| input["path"].as_str())?;
