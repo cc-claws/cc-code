@@ -55,6 +55,7 @@ Kimi K2.6 是 Moonshot AI 开源的原生多模态 Agent 模型，专为长程�
 
 | 对比项 | 其他终端 Agent | cc-code |
 |--------|---------------|------|
+| **ACP 工具结果改用标准 diff 内容** | v0.6.304 | 用 T3 Code 经 ACP 打开文件改动的差异时，只显示「不支持的差异格式，正在显示原始补丁」加一行 `Added 1 line to ...` 摘要。客户端渲染代码差异依赖两处标准 ACP 字段，而此前都未下发：`ToolCall.locations`（把调用归属到文件）与 `ToolCallUpdate.content: [{type:"diff", path, oldText, newText}]`（改动本体）。缺字段时客户端只能从 `rawOutput` 摘要里解析补丁，失败即退回原始文本。现 `cc-acp/src/event/mapper.rs` 在 `ToolStart` 对 `Write/Edit/MultiEdit` 下发 `locations`，并按 `toolCallId` 记录执行前快照与入参（事件泵顺序处理，Start 必先于 End）；`ToolEnd` 据此组装 `ToolContent::Diff`——`oldText` 只取快照（未知不猜），`newText` 优先入参 `content`、其次读落盘结果，新旧一致时不下发以免出现空补丁。既有 `_meta.peri.fileSnapshot` 保持不变，TUI 行为不受影响。权限请求同时补上 `toolCall.kind` 与 `locations`，提问 id 统一 trim、去重并在回填时还原（#1126）。 |
 | 运行时 | Node.js / Bun，动辄吃 1GB 内存 | Rust 原生，启动快，~50MB 内存 |
 | 模型绑定 | 锁死一家 LLM | 随便换：Anthropic、OpenAI 兼容、DeepSeek、GLM |
 | Prompt 缓存 | 每轮重算，token 白烧 | 冻结 system prompt，95-99% 缓存命中率 |
@@ -136,7 +137,6 @@ Kimi K2.6 是 Moonshot AI 开源的原生多模态 Agent 模型，专为长程�
 | **工具摘要行与正文同色（text_soft）** | v0.6.297 | Read 工具折叠后的摘要 `⎿ Read 32 lines` 与 Glob 摘要此前取 `inactive`（默认主题 `#999999`），而相邻的 Bash 输出正文取 `text_soft`（`#D0D0D0`），一屏之内出现两档不同的灰，看着像渲染不一致。现 `cc-tui/src/ui/message_render/mod.rs` 三处摘要统一改为 `text_soft`：助手气泡折叠态的 Read 摘要、`ToolCallGroup` 组内的 Read 摘要、组内 Glob 摘要与其内容行。`⎿` 折角前缀仍为 `inactive`，「前缀暗、内容亮」的层级不变；展开后的正文、Bash 输出配色与主题调色板均未改动，其他使用 `inactive` 的位置（状态栏、占位符、分隔线、折叠提示）不受影响（#1105）。 |
 | **思考摘要标题行与状态栏提示行同色（MUTED）** | v0.6.295 | 消息流的 `Thought for 15s, read 2 files, ran 4 shell commands (ctrl+o to expand)` 摘要行此前取 `theme::thinking_body()`（`inactive` 向 `subtle` 插值 0.7，默认主题得 `#666666`），而状态栏底部同一语义层级的提示行取 `MUTED`（`#999999`）；一档明暗之差让标题看着比状态栏更沉。现在两处摘要行——助手气泡的 `Reasoning` 分支与 `ToolCallGroup` 的 `thinking` 分支——改用 `theme::cur().inactive`：默认主题精确为 `#999999`，与 `MUTED` 一致，其余主题各随自身调色板。思考正文不动，仍是更暗的 `theme::thinking_body()`，标题与其下的内容保持一档差，`dim_markdown_lines` / `push_thinking_body` 的配色也未改（#1101, #1102）。 |
 | **长日志滚动不再构造整条消息的渲染成品** | v0.6.294 | 虚拟渲染此前把「测量」和「发布」耦在一起——滚进长消息中部时先按整条消息构造一份渲染成品（渲染行、换行映射、链接）再丢掉，真正发布视口时又整条复制一次；跨多条消息快速翻页还会把已装载的分段一路累积，直到发布阶段才开始淘汰，进程工作集随之抬升。现在两者解耦：`render_layout` 新增 `measure_viewport`，只做相对滚动定位与高度测量，不复制渲染行；`render` 才按视口范围发布成品，每个分段只发布可见行加两侧各一屏的已测量缓冲——40 行视口滚进 10,001 行日志中部时只发布 120 行，与整条渲染逐行等价（布局测试比对参考渲染的同一区段），滚动锚点与链接命中保持精确。分段驻留改用 `lru` crate 的 `LruCache`（工作区依赖），每次装载分段即按字节淘汰，普通分段共享 16 MiB 估算预算，超预算的单个分段可独占缓存；原先的 `evict` 只在发布末尾跑，且用 `used_at` 时间戳自选受害者。`/gc` 的渲染内存合计把虚拟驻留分段计入，已发布窗口仍单独估算，避免重复计数。`RenderWorker` 缓存 `has_live_sources`，不再每轮扫描全部源消息判断是否有活跃工具（#1098, #1099）。 |
-| **会话启动 Hook 提示紧贴首条用户消息** | v0.6.293 | `SessionStart` 的汇总和失败行连续显示在发起它的用户消息下方，包括后续轮次才收到的异步失败（#1096）。 |
 > 更早版本见 [CHANGELOG](./CHANGELOG.md)。
 
 ---
