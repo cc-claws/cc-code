@@ -2,6 +2,72 @@ use super::*;
 use cc_agent::kernel::Kernel;
 
 #[tokio::test]
+async fn delegated_profile_runs_the_configured_model_and_only_its_allowed_tools() {
+    let project = tempfile::tempdir().unwrap();
+    let directory = project.path().join(".claude/agents");
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(
+        directory.join("reader.md"),
+        "---\nname: reader\ndescription: Inspect files\nmodel: haiku\ntools: Read\n---\nPROFILE_INSTRUCTIONS",
+    )
+    .unwrap();
+    let fixture = project.path().join("test.txt");
+    std::fs::write(&fixture, "PROFILE_READ_RESULT").unwrap();
+    let read = make_http_stream_response(&format!(
+        "data: {}\n\ndata: [DONE]\n\n",
+        json!({"id":"profile-read", "choices":[{"index":0,"delta":{"role":"assistant", "tool_calls":[{
+            "index":0,"id":"read-fixture","type":"function", "function":{"name":"Read","arguments":json!({"file_path":fixture}).to_string()}
+        }]},"finish_reason":"tool_calls"}]})
+    ));
+    let endpoint = make_scripted_model_endpoint(MockProvider::OpenAi, vec![read]).await;
+    let mut config = make_agent_config(
+        project.path(),
+        make_provider(MockProvider::OpenAi, &endpoint.base_url),
+        "PARENT_INSTRUCTIONS".to_string(),
+        None,
+    );
+    config.peri_config = Arc::new(serde_json::from_value(json!({"config":{
+        "active_provider_id":"local", "active_alias":"sonnet", "providers":[{
+            "id":"local", "type":"openai", "apiKey":"loopback", "baseUrl":format!("{}/v1", endpoint.base_url),
+            "models":{"sonnet":"parent-model", "haiku":"profile-model"}
+        }]
+    }})).unwrap());
+    config.subagent_profile =
+        crate::session::subagent_profile::resolve_selection("agent:reader", &config.cwd, &[])
+            .unwrap()
+            .map(Arc::new);
+    let pool = Arc::new(Mutex::new(AgentPool::new()));
+    let (agent, _) = build_agent_with_embedded_memory(config, None, &pool);
+    let mut state = AgentState::new(project.path().to_string_lossy());
+    let output = tokio::time::timeout(
+        Duration::from_secs(15),
+        agent
+            .executor
+            .execute(AgentInput::text("Read the fixture"), &mut state, None),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(output.text, "ok");
+    assert!(!output.tool_calls[0].1.is_error);
+    let requests = endpoint.requests.lock();
+    assert_eq!(requests[0].body["model"], "profile-model");
+    let tool_names: Vec<_> = requests[0].body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(tool_names, ["Read"]);
+    assert!(requests[0].body["messages"]
+        .to_string()
+        .contains("PROFILE_INSTRUCTIONS"));
+    assert!(requests[1].body["messages"]
+        .to_string()
+        .contains("PROFILE_READ_RESULT"));
+}
+
+#[tokio::test]
 async fn forked_skills_receive_only_real_subagent_capabilities() {
     let directory = tempfile::tempdir().unwrap();
     let skill_directory = directory.path().join(".claude/skills/kernel-worker");

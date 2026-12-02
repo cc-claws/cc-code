@@ -121,6 +121,8 @@ pub struct FrozenSessionData {
     /// 会话创建时的内核 id；resume 时据此还原，不读全局配置。
     /// None = 旧会话（缺字段），回退全局配置并记 warn。
     pub kernel_id: Option<String>,
+    /// The selected native profile for ACP hosts that can configure a child session.
+    pub subagent_profile: Option<Arc<super::subagent_profile::SubagentProfile>>,
 }
 
 /// 从冻结数据与全局配置解析会话内核（建会话 / 每轮执行 / show 共用唯一入口）。
@@ -229,6 +231,9 @@ pub async fn execute_prompt(
     let project_provider = LlmProvider::from_config(&peri_config);
     let provider = project_provider.as_ref().unwrap_or(provider);
     let hook_groups = super::project_context::project_hook_groups(hook_groups, cwd);
+    let subagent_profile = frozen
+        .as_ref()
+        .and_then(|data| data.subagent_profile.clone());
     // 只有启动项目能沿用调用方的池，其余项目按 cwd 共享独立池（TUI 面板亦使用它）。
     let is_startup_project = std::env::current_dir()
         .ok()
@@ -322,10 +327,10 @@ pub async fn execute_prompt(
     );
 
     // Command interception — check if content is a slash command before building agent.
-    if let Some(text) = content.text_content().strip_prefix('/') {
-        if !text.is_empty() {
+    if let Some(text) = subagent_profile.is_none().then(|| content.text_content()) {
+        if text.starts_with('/') && text.len() > 1 {
             let command_registry = crate::session::command::default_command_registry();
-            if let Some((cmd, args)) = command_registry.find(&content.text_content()) {
+            if let Some((cmd, args)) = command_registry.find(&text) {
                 if cmd.kind() == crate::session::command::CommandKind::Immediate {
                     tracing::debug!(
                         command = %cmd.name(),
@@ -685,6 +690,7 @@ pub async fn execute_prompt(
             register_runtime,
             deregister_runtime,
             background_registry,
+            subagent_profile: subagent_profile.clone(),
         },
         cached_llm.as_ref(),
         &pool,
@@ -756,10 +762,39 @@ pub async fn execute_prompt(
         Some(queue) => agent_output.executor.with_steering(queue),
         None => agent_output.executor,
     };
+    let profile_hooks = subagent_profile.as_ref().map(|profile| {
+        let hooks: Vec<_> = hook_groups.iter().flatten().cloned().collect();
+        let sender = event_tx.lock().unwrap().clone();
+        (profile, hooks, sender)
+    });
+    if let Some((profile, hooks, sender)) = &profile_hooks {
+        cc_middlewares::subagent::fire_subagent_lifecycle_hooks_static(
+            hooks,
+            cc_middlewares::hooks::types::HookEvent::SubagentStart,
+            cwd,
+            &session_id,
+            &profile.id,
+            None,
+            sender.clone(),
+        )
+        .await;
+    }
     let result = agent_executor
         .execute(agent_input.clone(), &mut agent_state, Some(cancel.clone()))
         .await;
     drop(agent_executor);
+    if let Some((profile, hooks, sender)) = profile_hooks {
+        cc_middlewares::subagent::fire_subagent_lifecycle_hooks_static(
+            &hooks,
+            cc_middlewares::hooks::types::HookEvent::SubagentStop,
+            cwd,
+            &session_id,
+            &profile.id,
+            result.as_ref().ok().map(|output| output.text.as_str()),
+            sender,
+        )
+        .await;
+    }
 
     let failure = result.as_ref().err().map(|e| e.to_string());
     let ok = failure.is_none();

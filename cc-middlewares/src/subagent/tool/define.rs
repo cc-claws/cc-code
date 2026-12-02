@@ -306,55 +306,11 @@ impl SubAgentTool {
     }
 
     pub fn has_local_definition(&self, agent_id: &str) -> bool {
-        self.find_agent_definition(agent_id, &self.parent_cwd)
-            .is_some()
-    }
-
-    fn find_agent_definition(&self, agent_id: &str, cwd: &str) -> Option<std::path::PathBuf> {
-        // 查找顺序（与 scan_agents_with_extra_dirs 的列表顺序一致）：
-        // 项目级（candidate_paths 的 cwd 部分）> 用户级（candidate_paths 的
-        // home 部分）> 插件（extra_agent_dirs）> 内置。
-        AgentDefineMiddleware::candidate_paths(cwd, agent_id)
-            .into_iter()
-            .find(|p| p.is_file())
-            .or_else(|| {
-                // candidate_paths 为空即 agent_id 不安全（分隔符/..），插件
-                // 目录同样不得用它拼路径，否则等于重开路径遍历口子。
-                if !AgentDefineMiddleware::is_safe_agent_id(agent_id) {
-                    return None;
-                }
-                self.extra_agent_dirs
-                    .iter()
-                    .flat_map(|dir| {
-                        [
-                            dir.join(agent_id).join("agent.md"),
-                            dir.join(format!("{agent_id}.md")),
-                        ]
-                    })
-                    .find(|p| p.is_file())
-            })
+        find_agent_definition(agent_id, &self.parent_cwd, &self.extra_agent_dirs).is_some()
     }
 
     pub(crate) fn load_agent_def(&self, agent_id: &str, cwd: &str) -> Result<ClaudeAgent, String> {
-        if let Some(path) = self.find_agent_definition(agent_id, cwd) {
-            let content = std::fs::read_to_string(&path)
-                .map_err(|e| format!("Error: failed to read agent definition file: {}", e))?;
-            return parse_agent_file(&content).ok_or_else(|| {
-                format!(
-                    "Error: failed to parse agent definition file '{}'",
-                    path.display()
-                )
-            });
-        }
-
-        let built_in = get_built_in_agent(agent_id)
-            .ok_or_else(|| format!("Error: cannot find agent definition '{}'. Check .claude/agents/ or ~/.claude/agents/ directory or use a built-in agent (explore, plan, general-purpose, verification)", agent_id))?;
-        parse_agent_file(built_in.content).ok_or_else(|| {
-            format!(
-                "Error: failed to parse built-in agent definition '{}'",
-                agent_id
-            )
-        })
+        load_agent_definition(agent_id, cwd, &self.extra_agent_dirs)
     }
 
     pub(crate) fn overrides_from_agent_def(
@@ -372,6 +328,47 @@ impl SubAgentTool {
     ) -> Vec<Box<dyn BaseTool>> {
         crate::subagent::fork::filter_tools(&self.parent_tools, allowed, disallowed)
     }
+}
+
+fn find_agent_definition(
+    agent_id: &str,
+    cwd: &str,
+    extra_dirs: &[std::path::PathBuf],
+) -> Option<std::path::PathBuf> {
+    if !AgentDefineMiddleware::is_safe_agent_id(agent_id) {
+        return None;
+    }
+    AgentDefineMiddleware::candidate_paths(cwd, agent_id)
+        .into_iter()
+        .chain(extra_dirs.iter().flat_map(|dir| {
+            [
+                dir.join(agent_id).join("agent.md"),
+                dir.join(format!("{agent_id}.md")),
+            ]
+        }))
+        .find(|path| path.is_file())
+}
+
+/// Resolve a profile using the same project, user, plugin and built-in precedence as Agent.
+pub fn load_agent_definition(
+    agent_id: &str,
+    cwd: &str,
+    extra_dirs: &[std::path::PathBuf],
+) -> Result<ClaudeAgent, String> {
+    if let Some(path) = find_agent_definition(agent_id, cwd, extra_dirs) {
+        let content = std::fs::read_to_string(&path)
+            .map_err(|e| format!("Error: failed to read agent definition file: {e}"))?;
+        return parse_agent_file(&content).ok_or_else(|| {
+            format!(
+                "Error: failed to parse agent definition file '{}'",
+                path.display()
+            )
+        });
+    }
+    let built_in = get_built_in_agent(agent_id)
+        .ok_or_else(|| format!("Error: cannot find agent definition '{agent_id}'. Check .claude/agents/ or ~/.claude/agents/ directory or use a built-in agent (explore, plan, general-purpose, verification)"))?;
+    parse_agent_file(built_in.content)
+        .ok_or_else(|| format!("Error: failed to parse built-in agent definition '{agent_id}'"))
 }
 
 #[async_trait]

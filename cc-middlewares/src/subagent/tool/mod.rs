@@ -100,7 +100,7 @@ mod permission;
 /// `event_tx` 用来上报执行结果（`AgentEvent::HooksCompleted`，`tool_call_id` 恒为
 /// `None`）；`None` 表示无 UI 订阅，静默执行。子 Agent 的 hook 行归属主 Agent 还是
 /// 子 Agent 事件流不在本函数职责内——这里只保证结果能上报、不丢。
-async fn fire_subagent_lifecycle_hooks_static(
+pub async fn fire_subagent_lifecycle_hooks_static(
     registered_hooks: &[RegisteredHook],
     event: HookEvent,
     cwd: &str,
@@ -194,7 +194,7 @@ mod build_agent;
 mod define;
 mod execute_bg;
 mod skill;
-pub use define::SubAgentTool;
+pub use define::{load_agent_definition, SubAgentTool};
 
 #[cfg(test)]
 #[path = "tool_test.rs"]

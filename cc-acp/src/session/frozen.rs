@@ -175,6 +175,7 @@ pub fn build_frozen_session_data(
                 .id()
                 .to_string(),
         ),
+        subagent_profile: None,
     }
 }
 

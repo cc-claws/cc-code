@@ -221,6 +221,7 @@ fn test_system_prompt_no_accumulation_on_switch() {
         memory_entrypoint: None,
         memory_dir: None,
         kernel_id: Some("cc".to_string()),
+        subagent_profile: None,
     };
     let initial =
         crate::agent::builder::finalize_system_prompt(base.clone(), Kernel::cc(), "test-model");

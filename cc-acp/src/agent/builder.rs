@@ -15,6 +15,7 @@ use cc_agent::{
     agent::{
         compact::CompactConfig,
         events::{AgentEvent as ExecutorEvent, AgentEventHandler},
+        react::ReactLLM,
         token::ContextBudget,
     },
     kernel::{Kernel, MutationForm},
@@ -120,12 +121,13 @@ pub struct AcpAgentConfig {
     pub deregister_runtime: Option<DeregisterRuntimeFn>,
     /// Session-owned registry keeps child control available between prompts.
     pub background_registry: Option<Arc<cc_middlewares::BackgroundTaskRegistry>>,
+    pub subagent_profile: Option<Arc<crate::session::subagent_profile::SubagentProfile>>,
     /// 会话内核：提示词、工具方言、可见性、Edit 形态的唯一来源。
     pub kernel: Kernel,
 }
 
 pub struct AcpAgentOutput {
-    pub executor: ReActAgent<cc_agent::llm::RetryableLLM<BaseModelReactLLM>, AgentState>,
+    pub executor: ReActAgent<Box<dyn ReactLLM + Send + Sync>, AgentState>,
     pub todo_rx: tokio::sync::mpsc::Receiver<Vec<TodoItem>>,
     /// 后台任务完成事件的独立接收端（不随 executor 生命周期销毁）
     pub bg_event_rx: tokio::sync::mpsc::UnboundedReceiver<ExecutorEvent>,
@@ -215,6 +217,7 @@ fn build_agent_inner(
         register_runtime,
         deregister_runtime,
         background_registry,
+        subagent_profile,
         kernel,
     } = cfg;
 
@@ -524,6 +527,28 @@ fn build_agent_inner(
     if let Some(deregister) = deregister_runtime {
         subagent = subagent.with_deregister_runtime(deregister);
     }
+
+    if let Some(profile) = subagent_profile {
+        let executor = subagent
+            .build_tool(&cwd)
+            .build_profile_executor(
+                &profile.definition,
+                &profile.id,
+                &cwd,
+                session_id.as_deref().unwrap_or_default(),
+                false,
+            )
+            .with_event_handler(event_handler);
+        return (
+            AcpAgentOutput {
+                executor,
+                todo_rx,
+                bg_event_rx,
+            },
+            cached_llm.cloned(),
+        );
+    }
+
     let skill_tool = SkillTool::new(skill_dirs)
         .with_session_id(session_id.clone())
         .with_invoked_skills(invoked_skills.clone())
@@ -534,7 +559,7 @@ fn build_agent_inner(
         (
             pool.t3_delegation
                 .clone()
-                .filter(|delegation| delegation.is_ready()),
+                .filter(|delegation| delegation.is_ready() && delegation.matches_workspace(&cwd)),
             pool.wait_for_subagents,
         )
     };
@@ -545,6 +570,7 @@ fn build_agent_inner(
                 subagent
                     .build_tool(&cwd)
                     .with_attached_result(wait_for_subagents),
+                Arc::clone(&worktree_session_cwd),
             )
         } else if wait_for_subagents {
             vec![Box::new(
@@ -572,7 +598,7 @@ fn build_agent_inner(
     // spec 指定位置的内核段落与 `dialectize_known_hints` 定点提示语生效。
 
     // 构建 ReActAgent
-    let executor = ReActAgent::new(model)
+    let executor = ReActAgent::new(Box::new(model) as Box<dyn ReactLLM + Send + Sync>)
         .max_iterations(500)
         .with_context_budget(context_budget)
         .with_compact_config(compact_config)

@@ -81,11 +81,22 @@ pub(super) async fn execute_turn(
     let _guard = prompt_lock.lock().await;
     let sender = completion_sender(ctx, &cx, sid)?;
     let cancel = AgentCancellationToken::new();
-    let (session_cwd, history, thread_id, frozen, registry, pool) = {
+    let is_t3 = ctx.client.read().t3_code;
+    let (content, session_cwd, history, thread_id, frozen, registry, pool) = {
         let mut sessions = ctx.sessions.write();
         let session = sessions.get_mut(sid).ok_or("session not found")?;
+        let content = if is_t3 {
+            let profile = session
+                .frozen
+                .as_ref()
+                .and_then(|state| state.subagent_profile.as_deref());
+            subagent_profile::checked_prompt(content, profile)?
+        } else {
+            content
+        };
         session.cancel_token = Some(cancel.clone());
         (
+            content,
             Arc::clone(&session.session_cwd),
             session.history.clone(),
             session.thread_id.clone(),
@@ -103,7 +114,9 @@ pub(super) async fn execute_turn(
         let mut pool = pool.lock();
         pool.session_cwd = Some(Arc::clone(&session_cwd));
         pool.wait_for_subagents = !supports_subagents;
-        pool.t3_delegation.clone()
+        pool.t3_delegation
+            .clone()
+            .filter(|delegation| delegation.matches_workspace(&cwd))
     };
     if let Some(delegation) = t3_delegation {
         delegation.prepare().await;
