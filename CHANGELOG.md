@@ -4,6 +4,16 @@ Perihelion Agent 版本变更记录。
 
 ---
 
+## v0.6.304 — 2026-12-02
+
+### Fixes
+
+- **ACP 工具结果改用标准 diff 内容，T3 Code 等客户端恢复渲染真实代码差异（#1126）**：用 T3 Code 经 ACP 打开文件改动的差异时，只显示「不支持的差异格式，正在显示原始补丁」加一行 `Added 1 line to ...` 摘要文本。根因是客户端渲染代码差异依赖两处标准协议字段，而此前都未下发：`ToolCall.locations`（客户端据此把调用归属到文件）与 `ToolCallUpdate.content: [{type:"diff", path, oldText, newText}]`（改动本体）。缺字段时客户端只能从 `rawOutput` 摘要里解析补丁，解析失败即退回原始文本。现 `cc-acp/src/event/mapper.rs` 在 `ToolStart` 对 `Write/Edit/MultiEdit` 下发 `locations` 并按 `toolCallId` 记录执行前快照与入参（事件泵顺序处理，Start 必先于 End），`ToolEnd` 据此组装 `ToolContent::Diff`：`oldText` 只取快照（未知不猜），`newText` 优先入参 `content`、其次读落盘结果，新旧一致时不下发以避免空补丁。既有 `_meta.peri.fileSnapshot` 保持不变，TUI 行为不受影响。
+
+- **权限请求补 `kind`/`locations`，提问 id 规范化，修正审批误判与整表失败（#1126）**：审批侧，`session/request_permission` 的 `toolCall` 此前只带 title/status/rawInput，缺 `kind` 会让客户端回落成 `other`——T3 的 `acpOperationDisposition` 首行即取 `kind ?? "other"`，导致 `auto-accept-edits` 下本可自动放行的编辑变成弹窗打扰，沙箱 `workspaceWrite` 也失去越界判定依据。现补 `kind`（复用 `infer_tool_kind`）并对写类工具下发 `locations`。提问侧，客户端按原样比较 id 与 trim 后的值，带首尾空格的 id 会让**整张** elicitation 表单解析失败并直接 decline；现下发前统一 trim，空 id 与重复 id 退化为序号 id（重复 id 会让表单属性互相覆盖而丢题），回填答案仍映射回上游原始 id，选项描述注入改用同一套 wire id。验证：`cargo test -p cc-acp --lib` 289 项全过（含新增 10 项：diff content/locations/非写类工具不伪造 diff、权限 kind 与选项枚举、id trim/回溯/去重），`rustfmt --check` 通过，PR 的 Rustfmt 与三平台 Build CI 全绿。**未覆盖**：`QuestionItem` 无 `required` 概念，问题必答语义本次未引入；Bash 的 `rawOutput` 非 `{type:"bash",...,exitCode}` 结构，T3 仍会将其降级为 `dynamic_tool` 而非命令卡片，待后续单独处理。
+
+---
+
 ## v0.6.303 — 2026-12-01
 
 ### Fixes
