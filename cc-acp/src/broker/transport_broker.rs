@@ -1,7 +1,7 @@
 use agent_client_protocol::schema::{
     PermissionOption, PermissionOptionKind, RequestPermissionOutcome, RequestPermissionRequest,
-    RequestPermissionResponse, SelectedPermissionOutcome, SessionId, ToolCallStatus,
-    ToolCallUpdate, ToolCallUpdateFields,
+    RequestPermissionResponse, SelectedPermissionOutcome, SessionId, ToolCallLocation,
+    ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
 };
 use agent_client_protocol_schema::{
     CreateElicitationRequest, CreateElicitationResponse, ElicitationAction,
@@ -15,6 +15,7 @@ use cc_agent::interaction::{
 };
 use std::sync::Arc;
 
+use crate::event::mapper::{file_change_path, infer_tool_kind};
 use crate::transport::AcpTransport;
 
 /// A broker that uses [`AcpTransport`] to relay HITL and AskUser interactions
@@ -51,13 +52,20 @@ impl AcpTransportBroker {
         let mut decisions = Vec::with_capacity(items.len());
 
         for item in &items {
-            let tool_update = ToolCallUpdate::new(
-                item.tool_call_id.clone(),
-                ToolCallUpdateFields::new()
-                    .title(item.tool_name.clone())
-                    .status(ToolCallStatus::Pending)
-                    .raw_input(item.tool_input.clone()),
-            );
+            let mut fields = ToolCallUpdateFields::new()
+                .title(item.tool_name.clone())
+                .status(ToolCallStatus::Pending)
+                .raw_input(item.tool_input.clone())
+                // 客户端（T3）按 `kind` 决定这次改动是否需要打扰用户：
+                // 缺失时回落成 "other"，auto-accept-edits 下本可自动放行的编辑会变成弹窗，
+                // 沙箱越界判定也失去依据。
+                .kind(infer_tool_kind(&item.tool_name));
+            if let Some(path) = file_change_path(&item.tool_name, &item.tool_input) {
+                fields =
+                    fields.locations(vec![ToolCallLocation::new(std::path::PathBuf::from(path))]);
+            }
+
+            let tool_update = ToolCallUpdate::new(item.tool_call_id.clone(), fields);
 
             let options = vec![
                 PermissionOption::new("allow_once", "Allow once", PermissionOptionKind::AllowOnce),
@@ -109,8 +117,13 @@ impl AcpTransportBroker {
     async fn handle_questions(&self, requests: Vec<QuestionItem>) -> InteractionResponse {
         // Build an elicitation form schema from the questions
         let mut schema = ElicitationSchema::new();
+        // 客户端按原样比较 id 与 trim 后的值，带首尾空格的 id 会让**整张表单**解析失败
+        // 并被直接 decline。这里统一用 trim 后的 id 下发，回填时再映射回原始 id。
+        let mut wire_ids: Vec<String> = Vec::with_capacity(requests.len());
 
         for q in &requests {
+            let wire_id = unique_question_id(&q.id, wire_ids.len(), &wire_ids);
+            wire_ids.push(wire_id.clone());
             if q.multi_select && !q.options.is_empty() {
                 let options: Vec<EnumOption> = q
                     .options
@@ -120,7 +133,7 @@ impl AcpTransportBroker {
                 let prop = MultiSelectPropertySchema::titled(options)
                     .title(q.header.clone())
                     .description(q.question.clone());
-                schema = schema.property(&q.id, prop, false);
+                schema = schema.property(&wire_id, prop, false);
             } else if !q.options.is_empty() {
                 let options: Vec<EnumOption> = q
                     .options
@@ -131,12 +144,12 @@ impl AcpTransportBroker {
                     .one_of(options)
                     .title(q.header.clone())
                     .description(q.question.clone());
-                schema = schema.property(&q.id, prop, false);
+                schema = schema.property(&wire_id, prop, false);
             } else {
                 let prop = StringPropertySchema::new()
                     .title(q.header.clone())
                     .description(q.question.clone());
-                schema = schema.property(&q.id, prop, false);
+                schema = schema.property(&wire_id, prop, false);
             }
         }
 
@@ -148,7 +161,7 @@ impl AcpTransportBroker {
 
         // EnumOption only has const+title, no description field.
         // Inject description into each option's JSON so the TUI can read it.
-        inject_option_descriptions(&mut params, &requests);
+        inject_option_descriptions(&mut params, &requests, &wire_ids);
 
         match self
             .transport
@@ -161,7 +174,8 @@ impl AcpTransportBroker {
                         let content = accept.content.unwrap_or_default();
                         let answers: Vec<QuestionAnswer> = requests
                             .into_iter()
-                            .map(|q| map_elicitation_answer(q, &content))
+                            .zip(wire_ids)
+                            .map(|(q, wire_id)| map_elicitation_answer(q, &wire_id, &content))
                             .collect();
                         InteractionResponse::Answers(answers)
                     }
@@ -219,14 +233,16 @@ fn map_permission_response(resp: RequestPermissionResponse) -> ApprovalDecision 
     }
 }
 
+/// 客户端应答以 `wire_id` 为键，回填时仍还原成上游原始 id。
 fn map_elicitation_answer(
     q: QuestionItem,
+    wire_id: &str,
     content: &std::collections::BTreeMap<String, ElicitationContentValue>,
 ) -> QuestionAnswer {
     let mut selected = Vec::new();
     let mut text = None;
 
-    if let Some(val) = content.get(&q.id) {
+    if let Some(val) = content.get(wire_id) {
         match val {
             ElicitationContentValue::String(s) => {
                 if q.multi_select {
@@ -261,6 +277,30 @@ fn map_elicitation_answer(
     }
 }
 
+/// 规范化下发给客户端的提问 id。
+///
+/// 客户端（T3）要求 id 首尾无空白，否则整张表单解析失败并直接 decline；
+/// 空 id 无处回填，重复 id 会让表单属性互相覆盖而丢题。这几种情况都退化为
+/// 按序号命名的 id，原 id 回填时仍还原。
+fn unique_question_id(raw: &str, index: usize, taken: &[String]) -> String {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty() && !taken.iter().any(|used| used == trimmed) {
+        return trimmed.to_string();
+    }
+    let mut suffix = index + 1;
+    loop {
+        let candidate = if trimmed.is_empty() {
+            format!("question_{suffix}")
+        } else {
+            format!("{trimmed}_{suffix}")
+        };
+        if !taken.iter().any(|used| used == &candidate) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
 fn empty_answers(requests: Vec<QuestionItem>) -> Vec<QuestionAnswer> {
     requests
         .into_iter()
@@ -275,7 +315,11 @@ fn empty_answers(requests: Vec<QuestionItem>) -> Vec<QuestionAnswer> {
 /// Inject `description` from `QuestionOption` into the serialized JSON's
 /// `oneOf`/`anyOf` arrays. `EnumOption` (external crate) only has `const` + `title`,
 /// so we patch the JSON value post-serialization.
-fn inject_option_descriptions(params: &mut serde_json::Value, requests: &[QuestionItem]) {
+fn inject_option_descriptions(
+    params: &mut serde_json::Value,
+    requests: &[QuestionItem],
+    wire_ids: &[String],
+) {
     let Some(props) = params
         .get_mut("requestedSchema")
         .and_then(|s| s.get_mut("properties"))
@@ -284,11 +328,11 @@ fn inject_option_descriptions(params: &mut serde_json::Value, requests: &[Questi
         return;
     };
 
-    for q in requests {
+    for (q, wire_id) in requests.iter().zip(wire_ids) {
         if q.options.is_empty() {
             continue;
         }
-        let Some(prop) = props.get_mut(&q.id) else {
+        let Some(prop) = props.get_mut(wire_id) else {
             continue;
         };
         let key = if prop.get("type").and_then(|t| t.as_str()) == Some("array") {
@@ -314,3 +358,7 @@ fn inject_option_descriptions(params: &mut serde_json::Value, requests: &[Questi
         }
     }
 }
+
+#[cfg(test)]
+#[path = "transport_broker_test.rs"]
+mod tests;

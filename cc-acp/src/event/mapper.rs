@@ -317,7 +317,7 @@ pub fn map_event(event: &ExecutorEvent, context_window: u32) -> Vec<MappedEvent>
     }
 }
 
-fn infer_tool_kind(name: &str) -> ToolKind {
+pub(crate) fn infer_tool_kind(name: &str) -> ToolKind {
     match name {
         "Read" => ToolKind::Read,
         "Write" | "Edit" => ToolKind::Edit,
@@ -331,7 +331,7 @@ fn infer_tool_kind(name: &str) -> ToolKind {
 /// 写类工具的入参路径（`file_path` 为主，兼容 `path`）。
 ///
 /// 只有这三个工具会改动单个文件；其它工具返回 None，`locations` 保持为空。
-fn file_change_path(name: &str, input: &serde_json::Value) -> Option<String> {
+pub(crate) fn file_change_path(name: &str, input: &serde_json::Value) -> Option<String> {
     if !matches!(name, "Write" | "Edit" | "MultiEdit") {
         return None;
     }
