@@ -8,10 +8,13 @@
 //! - **Filtered**: MessageAdded, LlmCallStart, LlmCallEnd(usage:None)
 //!   → empty
 
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+
 use agent_client_protocol::schema::{
-    ContentBlock, ContentChunk, Plan, PlanEntry, PlanEntryPriority, PlanEntryStatus, SessionUpdate,
-    TextContent, ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
-    UsageUpdate,
+    ContentBlock, ContentChunk, Diff, Plan, PlanEntry, PlanEntryPriority, PlanEntryStatus,
+    SessionUpdate, TextContent, ToolCall, ToolCallContent, ToolCallLocation, ToolCallStatus,
+    ToolCallUpdate, ToolCallUpdateFields, ToolKind, UsageUpdate,
 };
 use cc_agent::agent::events::AgentEvent as ExecutorEvent;
 
@@ -148,12 +151,20 @@ pub fn map_event(event: &ExecutorEvent, context_window: u32) -> Vec<MappedEvent>
                 .kind(infer_tool_kind(name))
                 .status(ToolCallStatus::InProgress)
                 .raw_input(Some(input.clone()));
+            // 标准 ACP：`locations` 是客户端把该调用归属到某个文件的唯一依据。
+            // 缺它时，T3 等客户端只能拿到 rawOutput 摘要文本，无法定位文件。
+            if let Some(path) = file_change_path(name, input) {
+                tool_call = tool_call
+                    .locations(vec![ToolCallLocation::new(std::path::PathBuf::from(path))]);
+            }
             if let Some(snapshot) = file_snapshot {
                 tool_call = tool_call.meta(serde_json::Map::from_iter([(
                     "peri".into(),
                     serde_json::json!({"fileSnapshot": snapshot}),
                 )]));
             }
+            // 执行前快照 + 入参留档，`ToolEnd` 才能组装标准 ACP diff。
+            remember_file_change(tool_call_id, name, input, file_snapshot.as_ref());
             vec![MappedEvent::standard_with_src(
                 vec![SessionUpdate::ToolCall(tool_call)],
                 source_agent_id.clone(),
@@ -197,17 +208,24 @@ pub fn map_event(event: &ExecutorEvent, context_window: u32) -> Vec<MappedEvent>
                 Ok(v) => Some(v),
                 Err(_) => Some(serde_json::Value::String(output.clone())),
             };
+            let mut fields = ToolCallUpdateFields::new()
+                .title(name.clone())
+                .status(if *is_error {
+                    ToolCallStatus::Failed
+                } else {
+                    ToolCallStatus::Completed
+                })
+                .raw_output(raw_output);
+            // 标准 ACP：文件改动必须以 `content: [{type: "diff", path, oldText, newText}]`
+            // 下发，客户端（T3 / Zed）才能渲染真实代码差异；只发 raw_output 时客户端
+            // 只看到 "Added 1 line to ..." 这类摘要文本，解析不出补丁。
+            if let Some(content) = tool_end_diff_meta(tool_call_id) {
+                fields = fields.content(Some(content));
+            }
             vec![MappedEvent::standard_with_src(
                 vec![SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
                     tool_call_id.clone(),
-                    ToolCallUpdateFields::new()
-                        .title(name.clone())
-                        .status(if *is_error {
-                            ToolCallStatus::Failed
-                        } else {
-                            ToolCallStatus::Completed
-                        })
-                        .raw_output(raw_output),
+                    fields,
                 ))],
                 source_agent_id.clone(),
             )]
@@ -299,7 +317,7 @@ pub fn map_event(event: &ExecutorEvent, context_window: u32) -> Vec<MappedEvent>
     }
 }
 
-fn infer_tool_kind(name: &str) -> ToolKind {
+pub(crate) fn infer_tool_kind(name: &str) -> ToolKind {
     match name {
         "Read" => ToolKind::Read,
         "Write" | "Edit" => ToolKind::Edit,
@@ -308,6 +326,93 @@ fn infer_tool_kind(name: &str) -> ToolKind {
         "WebFetch" | "WebSearch" => ToolKind::Fetch,
         _ => ToolKind::Other,
     }
+}
+
+/// 写类工具的入参路径（`file_path` 为主，兼容 `path`）。
+///
+/// 只有这三个工具会改动单个文件；其它工具返回 None，`locations` 保持为空。
+pub(crate) fn file_change_path(name: &str, input: &serde_json::Value) -> Option<String> {
+    if !matches!(name, "Write" | "Edit" | "MultiEdit") {
+        return None;
+    }
+    ["file_path", "path"]
+        .iter()
+        .find_map(|key| input.get(*key).and_then(|v| v.as_str()))
+        .map(|path| path.trim().to_string())
+        .filter(|path| !path.is_empty())
+}
+
+/// `ToolStart` 记录的改动上下文，供 `ToolEnd` 组装标准 ACP diff 内容。
+///
+/// `ToolEnd` 事件本身只带工具名与结果文本，旧内容只能来自执行前采集的快照，
+/// 因此在这里按 `tool_call_id` 暂存（单事件泵顺序处理，Start 必先于 End）。
+struct FileChangeContext {
+    name: String,
+    input: serde_json::Value,
+    old_text: Option<String>,
+}
+
+static FILE_CHANGE_CONTEXTS: LazyLock<Mutex<HashMap<String, FileChangeContext>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// 记录写类工具的执行前快照；非写类工具不记录。
+fn remember_file_change(
+    tool_call_id: &str,
+    name: &str,
+    input: &serde_json::Value,
+    file_snapshot: Option<&cc_agent::tools::FileSnapshot>,
+) {
+    let Some(_path) = file_change_path(name, input) else {
+        return;
+    };
+    let context = FileChangeContext {
+        name: name.to_string(),
+        input: input.clone(),
+        old_text: file_snapshot.and_then(|s| s.old_content.clone()),
+    };
+    // 同一 id 重复上报（重试）时后到者覆盖；上下文没有跨轮用途，无需保留历史。
+    FILE_CHANGE_CONTEXTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(tool_call_id.to_string(), context);
+}
+
+/// 取出并清除某个工具调用记录的改动上下文。
+fn take_file_change(tool_call_id: &str) -> Option<FileChangeContext> {
+    FILE_CHANGE_CONTEXTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(tool_call_id)
+}
+
+/// 按 ACP 规范组装 `content: [{type: "diff", ...}]`。
+///
+/// 只在能确定改动时才返回：`oldText` 必须来自 `ToolStart` 快照（未知时不猜），
+/// `newText` 优先取工具入参里的新内容，其次读磁盘上的当前内容。
+fn file_change_content(context: FileChangeContext) -> Option<Vec<ToolCallContent>> {
+    let path = file_change_path(&context.name, &context.input)?;
+    let new_text = match context.name.as_str() {
+        "Write" => context
+            .input
+            .get("content")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        // Edit 的 new_string 是片段而非全文，全文只能读落盘结果。
+        _ => None,
+    }
+    .or_else(|| std::fs::read_to_string(&path).ok())?;
+    // 新旧一致时没有可展示的差异，发出去只会变成空补丁。
+    if context.old_text.as_deref() == Some(new_text.as_str()) {
+        return None;
+    }
+    Some(vec![ToolCallContent::Diff(
+        Diff::new(std::path::PathBuf::from(&path), new_text).old_text(context.old_text),
+    )])
+}
+
+/// `ToolEnd` 场景：取出 `ToolStart` 记录的上下文并回填 diff 内容。
+fn tool_end_diff_meta(tool_call_id: &str) -> Option<Vec<ToolCallContent>> {
+    file_change_content(take_file_change(tool_call_id)?)
 }
 
 #[cfg(test)]

@@ -637,3 +637,166 @@ fn test_llm_call_start_produces_no_output() {
         "LlmCallStart",
     );
 }
+
+// ── 标准 ACP 文件改动：locations + diff content ─────────────────────────────
+
+/// 写一个临时文件并返回路径；测试结束不清理（系统临时目录）。
+fn temp_file(name: &str, content: &str) -> std::path::PathBuf {
+    // MessageId 没有 Display 实现，用进程内计数保证文件名唯一。
+    static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!("peri-acp-diff-{name}-{seq}.txt"));
+    std::fs::write(&path, content).expect("临时文件应可写");
+    path
+}
+
+#[test]
+fn test_tool_start_edit_reports_location() {
+    let event = ExecutorEvent::ToolStart {
+        message_id: MessageId::new(),
+        tool_call_id: "edit-loc".into(),
+        name: "Edit".into(),
+        input: serde_json::json!({"file_path": "src/lib.rs", "old_string": "a", "new_string": "b"}),
+        file_snapshot: None,
+        source_agent_id: None,
+    };
+    let mapped = map_event(&event, 200_000);
+    let update = serde_json::to_value(&mapped[0].updates[0]).expect("应可序列化");
+    assert_eq!(
+        update["locations"],
+        serde_json::json!([{"path": "src/lib.rs"}]),
+        "客户端靠 locations 把调用归属到文件"
+    );
+    assert_eq!(update["kind"], "edit", "Edit 必须映射为 edit 类别");
+}
+
+#[test]
+fn test_tool_start_read_has_no_location() {
+    let event = ExecutorEvent::ToolStart {
+        message_id: MessageId::new(),
+        tool_call_id: "read-loc".into(),
+        name: "Read".into(),
+        input: serde_json::json!({"file_path": "src/lib.rs"}),
+        file_snapshot: None,
+        source_agent_id: None,
+    };
+    let mapped = map_event(&event, 200_000);
+    let update = serde_json::to_value(&mapped[0].updates[0]).expect("应可序列化");
+    assert!(
+        update.get("locations").is_none(),
+        "只有写类工具才声明改动位置"
+    );
+}
+
+#[test]
+fn test_tool_end_edit_emits_standard_diff_content() {
+    let path = temp_file("edit-end", "line1\nline2-changed\nline3\n");
+    let path_str = path.to_str().expect("临时路径应为 UTF-8").to_string();
+    let input = serde_json::json!({"file_path": path_str, "old_string": "line2", "new_string": "line2-changed"});
+
+    map_event(
+        &ExecutorEvent::ToolStart {
+            message_id: MessageId::new(),
+            tool_call_id: "edit-diff".into(),
+            name: "Edit".into(),
+            input: input.clone(),
+            file_snapshot: Some(cc_agent::tools::FileSnapshot {
+                old_content: Some("line1\nline2\nline3\n".to_string()),
+            }),
+            source_agent_id: None,
+        },
+        200_000,
+    );
+    let mapped = map_event(
+        &ExecutorEvent::ToolEnd {
+            message_id: MessageId::new(),
+            tool_call_id: "edit-diff".into(),
+            name: "Edit".into(),
+            output: format!("Added 1 line to {path_str}"),
+            is_error: false,
+            source_agent_id: None,
+        },
+        200_000,
+    );
+    let update = serde_json::to_value(&mapped[0].updates[0]).expect("应可序列化");
+    let content = update["content"].as_array().expect("必须携带 content");
+    assert_eq!(content.len(), 1, "单文件改动只发一条 diff");
+    assert_eq!(content[0]["type"], "diff");
+    assert_eq!(content[0]["path"], serde_json::json!(path_str));
+    assert_eq!(content[0]["oldText"], "line1\nline2\nline3\n");
+    assert_eq!(content[0]["newText"], "line1\nline2-changed\nline3\n");
+    assert!(
+        update["rawOutput"].is_string(),
+        "摘要文本保留在 rawOutput，不覆盖"
+    );
+}
+
+#[test]
+fn test_tool_end_write_without_snapshot_reports_new_file() {
+    let path = temp_file("write-new", "fresh\n");
+    let path_str = path.to_str().expect("临时路径应为 UTF-8").to_string();
+    map_event(
+        &ExecutorEvent::ToolStart {
+            message_id: MessageId::new(),
+            tool_call_id: "write-new".into(),
+            name: "Write".into(),
+            input: serde_json::json!({"file_path": path_str, "content": "fresh\n"}),
+            file_snapshot: Some(cc_agent::tools::FileSnapshot { old_content: None }),
+            source_agent_id: None,
+        },
+        200_000,
+    );
+    let mapped = map_event(
+        &ExecutorEvent::ToolEnd {
+            message_id: MessageId::new(),
+            tool_call_id: "write-new".into(),
+            name: "Write".into(),
+            output: "created".into(),
+            is_error: false,
+            source_agent_id: None,
+        },
+        200_000,
+    );
+    let update = serde_json::to_value(&mapped[0].updates[0]).expect("应可序列化");
+    let diff = &update["content"][0];
+    assert_eq!(diff["type"], "diff");
+    assert_eq!(diff["newText"], "fresh\n");
+    assert!(
+        diff.get("oldText").is_none_or(serde_json::Value::is_null),
+        "新文件没有原始内容，oldText 应为空"
+    );
+}
+
+#[test]
+fn test_tool_end_without_recorded_change_has_no_content() {
+    for name in ["Bash", "Read"] {
+        let tool_call_id = format!("no-diff-{name}");
+        map_event(
+            &ExecutorEvent::ToolStart {
+                message_id: MessageId::new(),
+                tool_call_id: tool_call_id.clone(),
+                name: name.into(),
+                input: serde_json::json!({"command": "ls", "file_path": "x"}),
+                file_snapshot: None,
+                source_agent_id: None,
+            },
+            200_000,
+        );
+        let mapped = map_event(
+            &ExecutorEvent::ToolEnd {
+                message_id: MessageId::new(),
+                tool_call_id,
+                name: name.into(),
+                output: "ok".into(),
+                is_error: false,
+                source_agent_id: None,
+            },
+            200_000,
+        );
+        let update = serde_json::to_value(&mapped[0].updates[0]).expect("应可序列化");
+        assert!(
+            update.get("content").is_none(),
+            "{name} 不是文件改动，不应伪造 diff 内容"
+        );
+    }
+}
