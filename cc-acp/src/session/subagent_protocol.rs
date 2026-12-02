@@ -54,10 +54,27 @@ pub fn session_update_payload(
     let mut payload = json!({ "sessionId": session_id, "update": serde_json::to_value(update)? });
     if let Some(obj) = payload.get_mut("update").and_then(Value::as_object_mut) {
         inject_tool_name(obj);
-        normalize_tool_payload(obj);
     }
     if let Some(source) = source_agent_id {
         payload["_peri"] = source_metadata(source);
+    }
+    Ok(payload)
+}
+
+/// 面向**外部 ACP 客户端**（T3 / Zed 等 stdio 场景）的 payload。
+///
+/// 与 [`session_update_payload`] 的唯一差别是多做一层形状归一：外部客户端按自己
+/// 的解析规则读 `rawOutput` / `rawInput`，需要把我们的文本转成它们认识的结构。
+/// **本地 TUI 不经过这里**——TUI 有自己的渲染逻辑，直接消费原始字段；在共用
+/// 函数里改形状会让 TUI 把结构化对象当成结果显示出来。
+pub fn client_session_update_payload(
+    session_id: &str,
+    update: &agent_client_protocol::schema::SessionUpdate,
+    source_agent_id: Option<&str>,
+) -> Result<Value, serde_json::Error> {
+    let mut payload = session_update_payload(session_id, update, source_agent_id)?;
+    if let Some(obj) = payload.get_mut("update").and_then(Value::as_object_mut) {
+        normalize_tool_payload(obj);
     }
     Ok(payload)
 }

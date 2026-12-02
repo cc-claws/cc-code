@@ -259,7 +259,7 @@ fn payload_with(name: &str, raw_input: Value, raw_output: Option<Value>) -> Valu
     }
     let parsed: agent_client_protocol::schema::SessionUpdate =
         serde_json::from_value(update).expect("update 应可反序列化");
-    session_update_payload("sess-1", &parsed, None).expect("payload 应可构造")
+    client_session_update_payload("sess-1", &parsed, None).expect("payload 应可构造")
 }
 
 #[test]
