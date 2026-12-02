@@ -70,7 +70,7 @@ pub(super) async fn execute_turn(
     sid: &str,
     content: MessageContent,
     background_results: Vec<BackgroundTaskResult>,
-) -> Result<StopReason, String> {
+) -> Result<TurnCompletion, String> {
     let prompt_lock = ctx
         .sessions
         .read()
@@ -81,12 +81,12 @@ pub(super) async fn execute_turn(
     let _guard = prompt_lock.lock().await;
     let sender = completion_sender(ctx, &cx, sid)?;
     let cancel = AgentCancellationToken::new();
-    let (cwd, history, thread_id, frozen, registry, pool) = {
+    let (session_cwd, history, thread_id, frozen, registry, pool) = {
         let mut sessions = ctx.sessions.write();
         let session = sessions.get_mut(sid).ok_or("session not found")?;
         session.cancel_token = Some(cancel.clone());
         (
-            session.cwd.clone(),
+            Arc::clone(&session.session_cwd),
             session.history.clone(),
             session.thread_id.clone(),
             session.frozen.clone(),
@@ -94,6 +94,11 @@ pub(super) async fn execute_turn(
             Arc::clone(&session.agent_pool),
         )
     };
+    // EnterWorktree / ExitWorktree 在运行中改写这个句柄：每轮取当前值做 cwd，
+    // 并把同一个句柄交给 AgentPool，工具与 worktree 中间件才共享切换结果。
+    // 缺这一步时 stdio 会话每轮都会退回 session/new 时的初始目录。
+    let cwd = cc_agent::session_cwd::current(&session_cwd);
+    pool.lock().session_cwd = Some(Arc::clone(&session_cwd));
     let history_len = history.len();
     let history_ids: Vec<_> = history.iter().map(BaseMessage::id).collect();
     let broker: Arc<dyn cc_agent::interaction::UserInteractionBroker> =
@@ -177,9 +182,44 @@ pub(super) async fn execute_turn(
     sink.send_update(SessionUpdate::SessionInfoUpdate(
         SessionInfoUpdate::new().updated_at(chrono::Utc::now().to_rfc3339()),
     ));
-    Ok(match result.stop_reason {
+    Ok(turn_completion(
+        result.ok,
+        result.stop_reason,
+        result.failure,
+    ))
+}
+
+/// 本轮如何结束。
+///
+/// ACP 的 `StopReason` 没有失败变体，成功的 `end_turn` 响应会让客户端把这一轮
+/// 当作已完成。agent 内部失败必须以 JSON-RPC error 结束，客户端才能显示失败。
+pub(super) enum TurnCompletion {
+    Stopped(StopReason),
+    Failed(String),
+}
+
+/// 把执行结果折算成协议层的结束方式。
+///
+/// 只有「agent 自己判定成功」才回 `end_turn`：`ok == false` 时的取消与迭代上限
+/// 已有各自的 StopReason，其余失败一律走 `Failed`。
+pub(super) fn turn_completion(
+    ok: bool,
+    stop_reason: executor::PromptStopReason,
+    failure: Option<String>,
+) -> TurnCompletion {
+    let reason = match stop_reason {
         executor::PromptStopReason::Cancelled => StopReason::Cancelled,
         executor::PromptStopReason::MaxTurnRequests => StopReason::MaxTurnRequests,
         executor::PromptStopReason::EndTurn => StopReason::EndTurn,
-    })
+    };
+    if !ok && reason == StopReason::EndTurn {
+        return TurnCompletion::Failed(
+            failure.unwrap_or_else(|| "Agent execution failed.".to_string()),
+        );
+    }
+    TurnCompletion::Stopped(reason)
 }
+
+#[cfg(test)]
+#[path = "acp_stdio_subagent_test.rs"]
+mod acp_stdio_subagent_test;

@@ -22,7 +22,11 @@ struct SessionInfo {
     #[allow(dead_code)] // session 标识字段，保留供调试
     session_id: String,
     thread_id: String,
+    /// 会话初始目录快照；运行中的当前目录以 `session_cwd` 句柄为准。
     cwd: String,
+    /// 可在运行中切换的会话目录（`EnterWorktree` / `ExitWorktree` 改写它）。
+    /// 必须每轮交给 `AgentPool`，否则工具会在切换后的下一轮退回初始目录。
+    session_cwd: cc_agent::session_cwd::SessionCwd,
     history: Vec<cc_agent::messages::BaseMessage>,
     cancel_token: Option<cc_agent::agent::AgentCancellationToken>,
     background_registry: Arc<cc_middlewares::BackgroundTaskRegistry>,
@@ -211,6 +215,7 @@ async fn resume_session(ctx: &StdioContext, sid: &str) -> Result<(), agent_clien
             SessionInfo {
                 session_id: sid.to_string(),
                 thread_id: sid.to_string(),
+                session_cwd: cc_agent::session_cwd::new_session_cwd(&cwd),
                 cwd,
                 history,
                 cancel_token: None,
@@ -695,6 +700,7 @@ pub async fn run_acp_stdio(cwd: String) -> anyhow::Result<()> {
                             SessionInfo {
                                 session_id: sid.clone(),
                                 thread_id: thread_id.clone(),
+                                session_cwd: cc_agent::session_cwd::new_session_cwd(&cwd_str),
                                 cwd: cwd_str,
                                 history: Vec::new(),
                                 cancel_token: None,
@@ -797,8 +803,21 @@ pub async fn run_acp_stdio(cwd: String) -> anyhow::Result<()> {
                     tokio::spawn(async move {
                         let result = subagent::execute_turn(&ctx_for_task, cx, &sid, content, vec![]).await;
                         match result {
-                            Ok(reason) => { let _ = responder.respond(PromptResponse::new(reason)); }
-                            Err(error) => { let _ = responder.respond_with_error(agent_client_protocol::Error::invalid_params().data(error)); }
+                            Ok(subagent::TurnCompletion::Stopped(reason)) => {
+                                let _ = responder.respond(PromptResponse::new(reason));
+                            }
+                            // agent 内部失败：回 JSON-RPC error，客户端才会把这一轮标记为失败。
+                            // 用 end_turn 回成功会让客户端显示「完成」（T3 的完成标识即由此派生）。
+                            Ok(subagent::TurnCompletion::Failed(message)) => {
+                                let _ = responder.respond_with_error(
+                                    agent_client_protocol::Error::internal_error().data(message),
+                                );
+                            }
+                            Err(error) => {
+                                let _ = responder.respond_with_error(
+                                    agent_client_protocol::Error::invalid_params().data(error),
+                                );
+                            }
                         }
                     });
 
@@ -1057,6 +1076,7 @@ pub async fn run_acp_stdio(cwd: String) -> anyhow::Result<()> {
                                 SessionInfo {
                                     session_id: sid.clone(),
                                     thread_id: sid.clone(),
+                                    session_cwd: cc_agent::session_cwd::new_session_cwd(&cwd),
                                     cwd,
                                     history,
                                     cancel_token: None,
@@ -1180,6 +1200,7 @@ pub async fn run_acp_stdio(cwd: String) -> anyhow::Result<()> {
                             SessionInfo {
                                 session_id: new_session_id.clone(),
                                 thread_id: new_thread_id.clone(),
+                                session_cwd: cc_agent::session_cwd::new_session_cwd(&cwd_str),
                                 cwd: cwd_str,
                                 history: copied_history,
                                 cancel_token: None,
