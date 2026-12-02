@@ -244,13 +244,37 @@ fn normalize_tool_payload(update: &mut serde_json::Map<String, Value>) {
         // 纯文本结果拿不到退出码，客户端只能显示一条无状态的命令卡片。
         // 转成 {type:"bash", output, exitCode} 后失败命令才有退出码徽标。
         "Bash" => {
-            if let Some(Value::String(text)) = update.get_mut("rawOutput") {
-                let (output, exit_code) = split_bash_output(text);
-                *update.get_mut("rawOutput").expect("刚取过可变引用") = json!({
-                    "type": "bash",
-                    "output": output,
-                    "exitCode": exit_code,
-                });
+            // 后台命令：客户端按 rawInput.variant 判断"这是持续运行的监控任务"，
+            // 据此在后台工作面板里显示为 monitor 而不是一条已结束的命令。
+            if let Some(Value::Object(input)) = update.get_mut("rawInput") {
+                let background = input
+                    .get("run_in_background")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if background {
+                    input
+                        .entry("variant".to_string())
+                        .or_insert_with(|| json!("monitor"));
+                }
+            }
+            let raw = update
+                .get("rawOutput")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            if let Some(text) = raw {
+                let replacement = if text.trim_start().starts_with(BACKGROUND_START_TAG) {
+                    // 任务刚启动、仍在运行：保持文本形态（不谎报 exitCode），
+                    // 只把写给模型看的内部协议换成人类可读的摘要。
+                    Value::String(summarize_background_start(&text))
+                } else {
+                    let (output, exit_code) = split_bash_output(&text);
+                    json!({
+                        "type": "bash",
+                        "output": output,
+                        "exitCode": exit_code,
+                    })
+                };
+                *update.get_mut("rawOutput").expect("刚取过可变引用") = replacement;
             }
         }
         // 客户端只在 rawInput.variant 或 rawOutput.action 上识别"这是网搜"。
@@ -264,6 +288,41 @@ fn normalize_tool_payload(update: &mut serde_json::Map<String, Value>) {
         }
         _ => {}
     }
+}
+
+/// 后台命令启动标记：由 `cc_tools::bash::format_background_task_started` 产出，
+/// 面向模型（告诉它别重跑、去读输出文件）。客户端 UI 直接显示会是一坨协议文本。
+const BACKGROUND_START_TAG: &str = "<background-task-started>";
+
+/// 取出 `<tag>...</tag>` 之间的内容。
+fn extract_tag<'a>(text: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = text.find(&open)? + open.len();
+    let end = text[start..].find(&close)? + start;
+    Some(&text[start..end])
+}
+
+/// 把后台任务启动的 XML 摘要成几行可读文本。
+///
+/// 保留 command / task id / 输出路径三个客户端真正需要的信息，
+/// 丢掉协议包裹，避免在 UI 里显示成一长串标签。
+fn summarize_background_start(text: &str) -> String {
+    let command = extract_tag(text, "command").unwrap_or("(unknown command)");
+    let mut out = format!("Background task started: {command}");
+    if let Some(task_id) = extract_tag(text, "task-id").filter(|v| !v.is_empty()) {
+        out.push_str(&format!(
+            "
+Task id: {task_id}"
+        ));
+    }
+    if let Some(output) = extract_tag(text, "output").filter(|v| !v.is_empty()) {
+        out.push_str(&format!(
+            "
+Output: {output}"
+        ));
+    }
+    out
 }
 
 /// 把 Grep 的上下文行 `path:12-: text` / `path:12+: text` 归一成 `path:12: text`。
