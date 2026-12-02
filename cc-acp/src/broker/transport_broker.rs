@@ -16,6 +16,7 @@ use cc_agent::interaction::{
 use std::sync::Arc;
 
 use crate::event::mapper::{file_change_path, infer_tool_kind};
+use crate::transport::types::AcpError;
 use crate::transport::AcpTransport;
 
 /// A broker that uses [`AcpTransport`] to relay HITL and AskUser interactions
@@ -87,12 +88,18 @@ impl AcpTransportBroker {
                 .await
             {
                 Ok(response) => {
+                    let raw = response.clone();
                     let decision = match serde_json::from_value::<RequestPermissionResponse>(
                         response,
                     ) {
                         Ok(resp) => map_permission_response(resp),
                         Err(e) => {
-                            tracing::warn!(error = %e, "Failed to parse RequestPermission response");
+                            tracing::warn!(
+                                error = %e,
+                                tool_call_id = %item.tool_call_id,
+                                response = %truncate_for_log(&raw.to_string(), RESPONSE_LOG_LIMIT),
+                                "RequestPermission 响应解析失败（客户端返回了不符合协议的结构）"
+                            );
                             ApprovalDecision::Reject {
                                 reason: format!("Invalid response: {e}"),
                                 source: None,
@@ -102,9 +109,18 @@ impl AcpTransportBroker {
                     decisions.push(decision);
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, "RequestPermission transport error");
+                    // 客户端把真实原因放在 `data` 里（例如 handler 内部抛错的 cause），
+                    // `Display` 只带 code+message，只看它会把最关键的线索丢掉。
+                    let detail = describe_acp_error(&e);
+                    tracing::warn!(
+                        session_id = %self.session_id.0,
+                        tool_call_id = %item.tool_call_id,
+                        tool_name = %item.tool_name,
+                        error = %detail,
+                        "session/request_permission 失败（客户端拒绝或处理出错）"
+                    );
                     decisions.push(ApprovalDecision::Reject {
-                        reason: format!("Permission request failed: {e}"),
+                        reason: format!("Permission request failed: {detail}"),
                         source: None,
                     });
                 }
@@ -299,6 +315,33 @@ fn unique_question_id(raw: &str, index: usize, taken: &[String]) -> String {
         }
         suffix += 1;
     }
+}
+
+/// 日志里保留多少字符的客户端响应/错误载荷。
+const RESPONSE_LOG_LIMIT: usize = 1200;
+
+/// 按字符边界截断，避免把 CJK 或多字节字符切坏（`&s[..n]` 会 panic）。
+fn truncate_for_log(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(limit).collect();
+    out.push('…');
+    out
+}
+
+/// 把客户端返回的 ACP 错误整理成一行可读文本。
+///
+/// `AcpError` 的 `Display` 只有 code 和 message，而客户端（如 T3）会把真实成因
+/// 塞在 `data` 里——例如 handler 内部抛错时的 cause（"no active turn" 之类）。
+/// 只打印 Display 会让最关键的线索静默消失，排障时只能靠猜。
+fn describe_acp_error(error: &AcpError) -> String {
+    let mut text = format!("[{}] {}", error.code, error.message);
+    if let Some(data) = &error.data {
+        text.push_str(" | data=");
+        text.push_str(&truncate_for_log(&data.to_string(), RESPONSE_LOG_LIMIT));
+    }
+    text
 }
 
 fn empty_answers(requests: Vec<QuestionItem>) -> Vec<QuestionAnswer> {

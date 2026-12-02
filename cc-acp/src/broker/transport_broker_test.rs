@@ -9,7 +9,7 @@ use cc_agent::interaction::{
 };
 use serde_json::Value;
 
-use super::{unique_question_id, AcpTransportBroker};
+use super::{describe_acp_error, truncate_for_log, unique_question_id, AcpTransportBroker};
 use crate::transport::types::{AcpError, IncomingMessage, RequestId};
 use crate::transport::AcpTransport;
 
@@ -213,4 +213,43 @@ fn test_duplicate_and_empty_ids_become_unique() {
     assert_eq!(unique_question_id("plan", 1, &taken), "plan_2");
     let taken = vec!["plan".to_string(), "plan_2".to_string()];
     assert_eq!(unique_question_id("plan", 2, &taken), "plan_3");
+}
+
+// ── 错误信息保留 ────────────────────────────────────────────────────────────
+
+#[test]
+fn test_error_description_keeps_client_data_payload() {
+    let error = AcpError::new(
+        -32603,
+        "ACP request handler failed for method 'session/request_permission'",
+    )
+    .with_data(serde_json::json!({
+        "detail": "ACP agent requested input without an active turn",
+        "cause": "No active ACP turn"
+    }));
+    let text = describe_acp_error(&error);
+    assert!(text.contains("-32603"), "必须保留错误码: {text}");
+    assert!(text.contains("request handler failed"), "保留 message");
+    assert!(
+        text.contains("without an active turn"),
+        "必须保留 data 里的真实成因，否则排障无从下手: {text}"
+    );
+}
+
+#[test]
+fn test_error_description_without_data() {
+    let error = AcpError::new(-32601, "Method not found");
+    assert_eq!(describe_acp_error(&error), "[-32601] Method not found");
+}
+
+#[test]
+fn test_truncate_for_log_is_cjk_safe() {
+    // 按字节切会 panic 或切出乱码；必须按字符边界。
+    let text = "中文内容".repeat(100);
+    let out = truncate_for_log(&text, 10);
+    assert_eq!(out.chars().count(), 11, "10 个字符 + 省略号");
+    assert!(out.ends_with('…'));
+
+    let short = "短文本";
+    assert_eq!(truncate_for_log(short, 10), short, "短文本不截断");
 }
