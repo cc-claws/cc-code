@@ -162,6 +162,7 @@ fn make_session_info(meta: &ThreadMeta, history: Vec<BaseMessage>) -> SessionInf
     SessionInfo {
         session_id: meta.id.clone(),
         thread_id: meta.id.clone(),
+        session_cwd: cc_agent::session_cwd::new_session_cwd(&meta.cwd),
         cwd: meta.cwd.clone(),
         history,
         cancel_token: None,

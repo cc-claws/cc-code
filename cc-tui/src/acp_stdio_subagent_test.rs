@@ -3,6 +3,9 @@
 //! 重点：agent 内部失败不能以 `end_turn` 结束，否则客户端（T3）会把这一轮
 //! 显示成「完成」。
 
+use agent_client_protocol::schema::StopReason;
+use cc_acp::session::executor;
+
 use super::*;
 
 #[test]
