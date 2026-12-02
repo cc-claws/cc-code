@@ -393,10 +393,18 @@ pub(crate) fn spawn_stdio_transport(
     args: &[String],
     env: &HashMap<String, String>,
 ) -> std::io::Result<rmcp::transport::child_process::TokioChildProcess> {
+    let arg_strs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    let cmd = crate::process::shell_command(command, &arg_strs);
+    spawn_stdio_process(cmd, command, env)
+}
+
+pub(crate) fn spawn_stdio_process(
+    mut cmd: tokio::process::Command,
+    command: &str,
+    env: &HashMap<String, String>,
+) -> std::io::Result<rmcp::transport::child_process::TokioChildProcess> {
     use std::process::Stdio;
 
-    let arg_strs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-    let mut cmd = crate::process::shell_command(command, &arg_strs);
     cmd.envs(env);
 
     let builder = rmcp::transport::child_process::TokioChildProcess::builder(cmd)

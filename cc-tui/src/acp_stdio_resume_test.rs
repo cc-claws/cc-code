@@ -135,6 +135,7 @@ fn make_stdio_context(thread_store: Arc<dyn ThreadStore>) -> StdioContext {
     }];
     let provider = cc_tui::app::agent::LlmProvider::from_config(&peri_config).unwrap();
     StdioContext {
+        client: Default::default(),
         provider: parking_lot::RwLock::new(provider),
         peri_config: parking_lot::RwLock::new(peri_config),
         permission_mode: SharedPermissionMode::new(PermissionMode::Bypass),

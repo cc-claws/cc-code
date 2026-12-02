@@ -529,6 +529,31 @@ fn build_agent_inner(
         .with_invoked_skills(invoked_skills.clone())
         .with_fork_tool(subagent.build_tool(&cwd));
 
+    let (t3_delegation, wait_for_subagents) = {
+        let pool = pool.lock();
+        (
+            pool.t3_delegation
+                .clone()
+                .filter(|delegation| delegation.is_ready()),
+            pool.wait_for_subagents,
+        )
+    };
+    let t3_tools_visible = t3_delegation.is_some();
+    let agent_tools: Vec<Box<dyn cc_agent::tools::BaseTool>> =
+        if let Some(delegation) = t3_delegation {
+            delegation.tools(
+                subagent
+                    .build_tool(&cwd)
+                    .with_attached_result(wait_for_subagents),
+            )
+        } else if wait_for_subagents {
+            vec![Box::new(
+                subagent.build_tool(&cwd).with_attached_result(true),
+            )]
+        } else {
+            Vec::new()
+        };
+
     // 上下文预算
     let mut context_window = model.context_window();
     let context_1m = peri_config.config.context_1m.unwrap_or(false);
@@ -557,7 +582,8 @@ fn build_agent_inner(
         .with_tool_filter(move |name: &str| {
             kernel.should_hide(name)
                 || (kernel.exposes_tool_search()
-                    && cc_middlewares::tool_search::is_deferred_tool(name))
+                    && cc_middlewares::tool_search::is_deferred_tool(name)
+                    && !(t3_tools_visible && crate::session::t3_delegation::is_control_tool(name)))
         })
         .with_shared_tools(Arc::clone(&shared_tools))
         .add_middleware(Box::new({
@@ -696,6 +722,9 @@ fn build_agent_inner(
         .with_event_handler(Arc::clone(&event_handler))
         .register_tool(Box::new(skill_tool))
         .register_tool(Box::new(ask_user_tool));
+    let executor = agent_tools
+        .into_iter()
+        .fold(executor, |executor, tool| executor.register_tool(tool));
 
     // LSP 中间件（条件注册，当有 LSP 服务器配置时）
     let executor = if !lsp_servers.is_empty() {

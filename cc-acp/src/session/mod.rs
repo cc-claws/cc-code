@@ -16,6 +16,7 @@ pub mod project_context;
 pub mod state_builders;
 pub mod steering;
 pub mod subagent_protocol;
+pub mod t3_delegation;
 
 use std::{collections::HashMap, sync::Arc};
 

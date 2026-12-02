@@ -216,6 +216,10 @@ pub enum AgentEvent {
         model: Option<String>,
         #[serde(default)]
         prompt: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_tool_call_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
     },
     /// 子 agent 执行完成
     SubagentStopped {

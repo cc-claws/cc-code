@@ -186,6 +186,15 @@ impl BackgroundTaskRegistry {
     }
 
     pub fn complete(&self, task_id: &str, result: BackgroundTaskResult) {
+        self.complete_with_notification(task_id, result, true);
+    }
+
+    pub(super) fn complete_with_notification(
+        &self,
+        task_id: &str,
+        result: BackgroundTaskResult,
+        notify: bool,
+    ) {
         let stopped = if let Some(runtime) = self.runtimes.lock().get_mut(task_id) {
             let is_stopped = runtime.cancel.is_cancelled() && !result.output.contains("timed out");
             runtime.snapshot.status = if is_stopped {
@@ -207,7 +216,7 @@ impl BackgroundTaskRegistry {
         // 且 PR #475 约束「停止不触发新模型轮次」——此通知无消费者需要。
         // 发送会导致 drain_notifications 将其写入 Human 消息，
         // TUI 侧以用户气泡渲染内部文本（#829）。
-        if !stopped && self.notification_tx.lock().send(result).is_err() {
+        if notify && !stopped && self.notification_tx.lock().send(result).is_err() {
             warn!(
                 task_id,
                 "background task complete: notification channel closed"

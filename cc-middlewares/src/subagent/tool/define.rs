@@ -68,6 +68,7 @@ pub struct SubAgentTool {
     pub(crate) parent_messages: Option<Arc<RwLock<Vec<BaseMessage>>>>,
     /// 后台任务注册中心（run_in_background 模式使用）
     pub(crate) background_registry: Option<Arc<BackgroundTaskRegistry>>,
+    pub(crate) attached_result: bool,
     /// 子 agent 生命周期 hook（SubagentStart/SubagentStop）
     pub(crate) registered_hooks: Arc<Vec<RegisteredHook>>,
     /// Per-child event handler factory
@@ -153,6 +154,7 @@ impl SubAgentTool {
             cancel: None,
             parent_messages: None,
             background_registry: None,
+            attached_result: false,
             registered_hooks: Arc::new(Vec::new()),
             child_handler_factory: None,
             bg_event_sender: None,
@@ -196,6 +198,12 @@ impl SubAgentTool {
 
     pub fn with_background_registry(mut self, registry: Arc<BackgroundTaskRegistry>) -> Self {
         self.background_registry = Some(registry);
+        self
+    }
+
+    /// Return the final result in the tool call for ACP clients without child sessions.
+    pub fn with_attached_result(mut self, attached: bool) -> Self {
+        self.attached_result = attached;
         self
     }
 
@@ -297,11 +305,16 @@ impl SubAgentTool {
         config
     }
 
-    pub(crate) fn load_agent_def(&self, agent_id: &str, cwd: &str) -> Result<ClaudeAgent, String> {
+    pub fn has_local_definition(&self, agent_id: &str) -> bool {
+        self.find_agent_definition(agent_id, &self.parent_cwd)
+            .is_some()
+    }
+
+    fn find_agent_definition(&self, agent_id: &str, cwd: &str) -> Option<std::path::PathBuf> {
         // 查找顺序（与 scan_agents_with_extra_dirs 的列表顺序一致）：
         // 项目级（candidate_paths 的 cwd 部分）> 用户级（candidate_paths 的
         // home 部分）> 插件（extra_agent_dirs）> 内置。
-        let agent_path = AgentDefineMiddleware::candidate_paths(cwd, agent_id)
+        AgentDefineMiddleware::candidate_paths(cwd, agent_id)
             .into_iter()
             .find(|p| p.is_file())
             .or_else(|| {
@@ -319,9 +332,11 @@ impl SubAgentTool {
                         ]
                     })
                     .find(|p| p.is_file())
-            });
+            })
+    }
 
-        if let Some(path) = agent_path {
+    pub(crate) fn load_agent_def(&self, agent_id: &str, cwd: &str) -> Result<ClaudeAgent, String> {
+        if let Some(path) = self.find_agent_definition(agent_id, cwd) {
             let content = std::fs::read_to_string(&path)
                 .map_err(|e| format!("Error: failed to read agent definition file: {}", e))?;
             return parse_agent_file(&content).ok_or_else(|| {
@@ -366,7 +381,11 @@ impl BaseTool for SubAgentTool {
     }
 
     fn description(&self) -> &str {
-        AGENT_DESCRIPTION
+        if self.attached_result {
+            "Launch a sub-agent and wait for its result in this tool call. Include the task, context, constraints, and expected output in the prompt. Report the result to the user after the tool returns. Use action=stop with the exact task ID to stop an active Peri task."
+        } else {
+            AGENT_DESCRIPTION
+        }
     }
 
     fn parameters(&self) -> serde_json::Value {

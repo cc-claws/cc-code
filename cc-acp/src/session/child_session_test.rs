@@ -52,18 +52,31 @@ fn test_remove_after_terminal() {
 }
 
 #[test]
-fn test_lifecycle_state_mapping() {
-    assert_eq!(lifecycle_state("started", false), Some(("running", None)));
-    assert_eq!(lifecycle_state("progress", false), None, "progress 不宣告");
-    assert_eq!(
-        lifecycle_state("stopped", false),
-        Some(("completed", Some("end_turn")))
-    );
-    assert_eq!(
-        lifecycle_state("stopped", true),
-        Some(("failed", Some("error")))
-    );
-    assert_eq!(lifecycle_state("unknown", false), None);
+fn test_started_and_stopped_each_emit_once() {
+    for (status, is_error, reason) in [
+        ("completed", false, "end_turn"),
+        ("failed", true, "error"),
+        ("stopped", true, "cancelled"),
+    ] {
+        let registry = ChildSessionRegistry::new();
+        let start = json!({"event": "started", "instanceId": "inst", "taskPreview": "Check"});
+        let stop = json!({"event": "stopped", "instanceId": "inst", "status": status,
+            "isError": is_error, "result": "Agent failed"});
+        assert_eq!(registry.announced_session_id("inst"), None);
+        let announced = registry.lifecycle_update("parent", &start).unwrap();
+        assert_eq!(announced["state"]["state"], "running");
+        assert_eq!(announced["title"], "Check");
+        assert!(registry.lifecycle_update("parent", &start).is_none());
+        let terminal = registry.lifecycle_update("parent", &stop).unwrap();
+        assert_eq!(terminal["sessionId"], announced["sessionId"]);
+        assert_eq!(terminal["state"]["state"], "idle");
+        assert_eq!(terminal["state"]["stopReason"], reason);
+        if reason == "error" {
+            assert_eq!(terminal["state"]["error"]["message"], "Agent failed");
+        }
+        assert!(registry.lifecycle_update("parent", &stop).is_none());
+        assert_eq!(registry.announced_session_id("inst"), None);
+    }
 }
 
 #[test]
