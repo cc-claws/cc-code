@@ -85,9 +85,9 @@ SDK (JSON-RPC)
 
 ### T3 Code 子任务
 
-在 T3 Code 的 **Local ACP command** 中将可执行文件设为 `cc-code`，参数填 `acp`。T3 Code 随会话传入的 `t3-code` MCP 提供 `delegate_task` 时，内置 `general-purpose` 子 agent 会在 T3 Code 中创建可展开的任务。任务继承父线程的 provider 和模型，T3 Code 负责展示运行过程、完成状态，并将结果送回主线程。
+在 T3 Code 的 **Local ACP command** 中将可执行文件设为 `cc-code`，参数填 `acp`。T3 Code 随会话传入的 `t3-code` MCP 提供 `delegate_task` 时，`general-purpose`、`explore`、`plan`、`verification` 及自定义 Peri 代理可以在父对话中创建独立任务卡。点击卡片可查看子线程的工具记录和终态，结果会回到主线程。
 
-Peri 专用 agent、上下文分叉、自定义目录和超时继续使用 Peri 执行器。ACP 客户端声明 `clientCapabilities.subagents` 时，可在子会话查看过程与终态。其余客户端会在原 `Agent` 工具调用中收到最终结果，主 agent 随即汇报结论。
+专用代理通过 T3 的 **Peri Agent Profile** 会话选项载入原生定义，可使用其中指定的模型、工具、技能和轮次上限。上下文分叉、目录或模型覆盖、显式超时和专用代理的 worktree 任务由 Peri 执行器处理。支持 `clientCapabilities.subagents` 的 ACP 客户端可以查看这些原生子会话的过程与终态，其余客户端会在原 `Agent` 调用中收到最终结果。
 
 ### Frozen Data Flow
 

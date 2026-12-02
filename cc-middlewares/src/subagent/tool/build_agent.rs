@@ -73,8 +73,45 @@ impl super::SubAgentTool {
                 .map_err(|e| format!("Failed to create child thread: {}", e))?;
         }
 
-        // 3. Filter tools（fork 全量继承主 Agent，filter_tools 内部仍剔除 Agent 防递归）
-        let mut filtered_tools = if options.fork {
+        let builder =
+            self.build_profile_executor(agent_def, agent_name, cwd, &child_thread_id, options.fork);
+        let state = if let Some(ref store) = self.thread_store {
+            AgentState::new(cwd.to_string())
+                .with_persistence(Arc::clone(store), child_thread_id.clone())
+        } else {
+            AgentState::new(cwd.to_string())
+        }
+        .with_context("source_agent_id", child_thread_id.clone());
+
+        // 后台任务独立于父级取消；同步 Skill 的取消必须级联。
+        let cancel_token = Some(if options.cascade_cancel {
+            self.cancel
+                .as_ref()
+                .map(AgentCancellationToken::child_token)
+                .unwrap_or_default()
+        } else {
+            AgentCancellationToken::new()
+        });
+
+        Ok(AgentBuildResult {
+            builder,
+            state,
+            child_thread_id,
+            cancel_token,
+        })
+    }
+
+    /// Build the native profile's executor. The host supplies the thread and event routing.
+    pub fn build_profile_executor(
+        &self,
+        agent_def: &ClaudeAgent,
+        agent_name: &str,
+        cwd: &str,
+        session_id: &str,
+        fork: bool,
+    ) -> SubReActAgent {
+        // fork 全量继承主 Agent，filter_tools 内部仍剔除 Agent 防递归。
+        let mut filtered_tools = if fork {
             self.filter_tools(&ToolsValue::Empty, &ToolsValue::Empty)
         } else {
             self.filter_tools(
@@ -88,7 +125,7 @@ impl super::SubAgentTool {
         let child_skill_tool = crate::tools::SkillTool::new(
             crate::skills::SkillsMiddleware::resolve_dirs_static(cwd, &self.extra_skill_dirs),
         )
-        .with_session_id(Some(child_thread_id.clone()))
+        .with_session_id(Some(session_id.to_string()))
         .with_invoked_skills(invoked_skills);
         for tool in &mut filtered_tools {
             if tool.name() == "Skill" {
@@ -125,12 +162,12 @@ impl super::SubAgentTool {
         // 6. Build agent
         // 子 Agent 必须与主 Agent 使用同一内核可见性过滤，并遵循自身的工具白名单与禁用项，
         // 否则模型会看到执行入口随后会拒绝的工具（中间件注册的 TodoWrite/Skill 也在此列）。
-        let disallowed_for_filter: Vec<String> = if options.fork {
+        let disallowed_for_filter: Vec<String> = if fork {
             Vec::new()
         } else {
             agent_def.frontmatter.disallowed_tools.to_vec()
         };
-        let allowed_for_filter: Vec<String> = if options.fork {
+        let allowed_for_filter: Vec<String> = if fork {
             Vec::new()
         } else {
             agent_def.frontmatter.tools.to_vec()
@@ -152,18 +189,18 @@ impl super::SubAgentTool {
 
         // 7. Middlewares（fork 不带 agent.md 的 skills，其余链完全一致）
         let mut middleware_config = self.permission_config(
-            if options.fork {
+            if fork {
                 SubAgentMiddlewareConfig::for_fork(cwd)
             } else {
                 SubAgentMiddlewareConfig::for_agent_def(agent_def.frontmatter.skills.clone(), cwd)
             }
             .with_inherited_instructions(self.inherited_instructions.clone()),
-            if options.fork {
+            if fork {
                 &ToolsValue::Empty
             } else {
                 &agent_def.frontmatter.tools
             },
-            if options.fork {
+            if fork {
                 &ToolsValue::Empty
             } else {
                 &agent_def.frontmatter.disallowed_tools
@@ -201,7 +238,7 @@ impl super::SubAgentTool {
 
         // 8. System prompt（fork 续用主 Agent 人格，不做 agent.md 覆写）
         if let Some(ref builder) = self.system_builder {
-            let overrides = if options.fork {
+            let overrides = if fork {
                 None
             } else {
                 Self::overrides_from_agent_def(
@@ -219,31 +256,7 @@ impl super::SubAgentTool {
             agent_builder = agent_builder.register_tool(tool);
         }
 
-        // 10. Agent state
-        let state = if let Some(ref store) = self.thread_store {
-            AgentState::new(cwd.to_string())
-                .with_persistence(Arc::clone(store), child_thread_id.clone())
-        } else {
-            AgentState::new(cwd.to_string())
-        }
-        .with_context("source_agent_id", child_thread_id.clone());
-
-        // 11. 后台任务独立于父级取消；同步 Skill 的取消必须级联。
-        let cancel_token = Some(if options.cascade_cancel {
-            self.cancel
-                .as_ref()
-                .map(AgentCancellationToken::child_token)
-                .unwrap_or_default()
-        } else {
-            AgentCancellationToken::new()
-        });
-
-        Ok(AgentBuildResult {
-            builder: agent_builder,
-            state,
-            child_thread_id,
-            cancel_token,
-        })
+        agent_builder
     }
 }
 

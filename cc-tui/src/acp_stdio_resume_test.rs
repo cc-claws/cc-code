@@ -176,6 +176,40 @@ fn make_session_info(meta: &ThreadMeta, history: Vec<BaseMessage>) -> SessionInf
 }
 
 #[tokio::test]
+async fn t3_profile_selection_only_changes_the_target_session() -> anyhow::Result<()> {
+    let workspace = tempfile::tempdir()?;
+    let cwd = workspace.path().to_string_lossy().into_owned();
+    let meta = ThreadMeta::new(cwd.clone());
+    let context = make_stdio_context(make_context_thread_store(meta.clone(), vec![]));
+    resume_session(&context, &meta.id).await?;
+
+    let other_meta = ThreadMeta::new(cwd);
+    let mut other = make_session_info(&other_meta, vec![]);
+    other.frozen = context.sessions.read()[&meta.id].frozen.clone();
+    context
+        .sessions
+        .write()
+        .insert(other_meta.id.clone(), other);
+
+    assert!(set_stdio_subagent_profile(&context, &meta.id, "agent:explore").is_err());
+    context.client.write().t3_code = true;
+    set_stdio_subagent_profile(&context, &meta.id, "agent:explore").unwrap();
+    assert!(set_stdio_subagent_profile(&context, &meta.id, "agent:../invalid").is_err());
+
+    for (id, expected) in [(&meta.id, "agent:explore"), (&other_meta.id, "default")] {
+        let options = serde_json::to_value(stdio_config_options(&context, id))?;
+        let profile = options
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|option| option["id"] == subagent_profile::CONFIG_ID)
+            .unwrap();
+        assert_eq!(profile["currentValue"], expected);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_resume_populates_missing_kernel_snapshot_without_reloading_nonempty_history(
 ) -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;

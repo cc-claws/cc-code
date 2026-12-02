@@ -10,8 +10,9 @@ use agent_client_protocol::schema::{
     ToolCallUpdateFields,
 };
 use agent_client_protocol::{Client, ConnectionTo};
-use cc_acp::session::subagent_protocol::{
-    RoutedCancelNotification, RoutedInitializeRequest, RoutedPromptRequest,
+use cc_acp::session::{
+    subagent_profile,
+    subagent_protocol::{RoutedCancelNotification, RoutedInitializeRequest, RoutedPromptRequest},
 };
 use cc_agent::messages::{BaseMessage, ContentBlock as PeriContentBlock, MessageContent};
 
@@ -72,12 +73,13 @@ struct StdioClientCapabilities {
 
 impl StdioContext {
     fn set_t3_mcp(&self, session_id: &str, servers: &[agent_client_protocol::schema::McpServer]) {
-        let delegation = if self.client.read().t3_code {
-            cc_acp::session::t3_delegation::T3Delegation::from_servers(servers)
-        } else {
-            None
-        };
+        let is_t3 = self.client.read().t3_code;
         if let Some(session) = self.sessions.read().get(session_id) {
+            let delegation = if is_t3 {
+                cc_acp::session::t3_delegation::T3Delegation::from_servers(&session.cwd, servers)
+            } else {
+                None
+            };
             let mut pool = session.agent_pool.lock();
             if pool.t3_delegation.as_ref().map(|d| d.server())
                 != delegation.as_ref().map(|d| d.server())
@@ -125,20 +127,48 @@ fn stdio_config_options(
     session_id: &str,
 ) -> Vec<agent_client_protocol::schema::SessionConfigOption> {
     let mut config = ctx.peri_config.read().clone();
-    if let Some(id) = ctx
-        .sessions
-        .read()
-        .get(session_id)
-        .and_then(|session| session.frozen.as_ref())
-        .and_then(|frozen| frozen.kernel_id.as_ref())
-    {
+    let session_config = ctx.sessions.read().get(session_id).map(|session| {
+        let frozen = session.frozen.as_ref();
+        (
+            cc_agent::session_cwd::current(&session.session_cwd),
+            frozen.and_then(|state| state.kernel_id.clone()),
+            frozen.and_then(|state| state.subagent_profile.clone()),
+        )
+    });
+    if let Some((_, Some(id), _)) = &session_config {
         config.config.agent_kernel = Some(id.clone());
     }
-    cc_acp::dispatch::config_update::make_config_options(
+    let mut options = cc_acp::dispatch::config_update::make_config_options(
         &config,
         &ctx.provider.read(),
         ctx.permission_mode.load(),
-    )
+    );
+    if ctx.client.read().t3_code {
+        if let Some((cwd, _, profile)) = session_config {
+            options.push(subagent_profile::config_option(
+                &cwd,
+                &ctx.plugin_agent_dirs,
+                profile.as_deref(),
+            ));
+        }
+    }
+    options
+}
+
+fn set_stdio_subagent_profile(ctx: &StdioContext, sid: &str, value: &str) -> Result<(), String> {
+    if !ctx.client.read().t3_code {
+        return Err("Peri agent profiles are unavailable to this client".to_string());
+    }
+    let mut sessions = ctx.sessions.write();
+    let session = sessions.get_mut(sid).ok_or("session not found")?;
+    let cwd = cc_agent::session_cwd::current(&session.session_cwd);
+    let selected = subagent_profile::resolve_selection(value, &cwd, &ctx.plugin_agent_dirs)?;
+    let frozen = session
+        .frozen
+        .as_mut()
+        .ok_or("session has no frozen configuration")?;
+    frozen.subagent_profile = selected.map(Arc::new);
+    Ok(())
 }
 
 fn stdio_kernel_status(
@@ -683,7 +713,9 @@ pub async fn run_acp_stdio(cwd: String) -> anyhow::Result<()> {
                     let capabilities = match serde_json::from_value::<InitializeRequest>(req.0) {
                         Ok(request) => StdioClientCapabilities {
                             subagents,
-                            t3_code: request.client_info.is_some_and(|info| info.name == "t3-code"),
+                            t3_code: request.client_info.is_some_and(|info| {
+                                matches!(info.name.as_str(), "t3-code" | "t3-code-provider-test" | "t3-code-session-manager")
+                            }),
                         },
                         Err(error) => return responder.respond_with_error(
                             agent_client_protocol::Error::invalid_params().data(error.to_string()),
@@ -959,6 +991,14 @@ pub async fn run_acp_stdio(cwd: String) -> anyhow::Result<()> {
                                 "agent_kernel" => {
                                     if let Err(error) = set_stdio_kernel(&ctx, req.session_id.0.as_ref(), v).await {
                                         let _ = responder.respond_with_error(error);
+                                        return Ok(());
+                                    }
+                                }
+                                subagent_profile::CONFIG_ID => {
+                                    if let Err(error) = set_stdio_subagent_profile(&ctx, req.session_id.0.as_ref(), v) {
+                                        let _ = responder.respond_with_error(
+                                            agent_client_protocol::Error::invalid_params().data(error),
+                                        );
                                         return Ok(());
                                     }
                                 }

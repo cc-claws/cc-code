@@ -13,7 +13,7 @@ async fn ordinary_spawn_uses_t3_async_with_the_original_tool_call_id() {
         source_agent_id: None,
     };
     let request = invocation
-        .scope(async { delegation_input(&input) })
+        .scope(async { delegation_input(&input, false) })
         .await
         .unwrap();
     assert_eq!(
@@ -31,7 +31,6 @@ async fn ordinary_spawn_uses_t3_async_with_the_original_tool_call_id() {
 #[test]
 fn peri_specific_inputs_keep_their_native_execution() {
     for (property, value) in [
-        ("subagent_type", json!("plan")),
         ("fork", json!(true)),
         ("cwd", json!("other")),
         ("model", json!("configured")),
@@ -41,7 +40,32 @@ fn peri_specific_inputs_keep_their_native_execution() {
     ] {
         let mut input = json!({"subagent_type": "general-purpose", "prompt": "Check"});
         input[property] = value;
-        assert_eq!(delegation_input(&input), None, "{property}");
+        assert_eq!(delegation_input(&input, false), None, "{property}");
+    }
+    let input = json!({"subagent_type": "plan", "prompt": "Check", "isolation": "worktree"});
+    assert_eq!(delegation_input(&input, false), None);
+}
+
+#[test]
+fn specialized_spawn_passes_the_profile_as_a_t3_model_option() {
+    for (id, local_override) in [
+        ("explore", false),
+        ("plan", false),
+        ("reviewer", true),
+        ("general-purpose", true),
+    ] {
+        let input = json!({"subagent_type": id, "prompt": "Complete the check"});
+        let params = delegation_input(&input, local_override).unwrap();
+        let profile = format!("agent:{id}");
+        assert_eq!(params["title"], id);
+        assert_eq!(
+            params["target"]["options"],
+            json!([{"id": subagent_profile::CONFIG_ID, "value": profile}])
+        );
+        assert_eq!(
+            params["task"],
+            subagent_profile::delegated_task(&profile, "Complete the check")
+        );
     }
 }
 
@@ -52,8 +76,10 @@ fn the_t3_bridge_is_taken_from_the_session_mcp_servers() {
         {"name":"t3-code", "command":"/some path/t3", "args":["acp-mcp-bridge"], "env":[]}
     ]))
     .unwrap();
-    assert!(T3Delegation::from_servers(&servers[..1]).is_none());
-    let delegation = T3Delegation::from_servers(&servers).unwrap();
+    assert!(T3Delegation::from_servers("project", &servers[..1]).is_none());
+    let delegation = T3Delegation::from_servers("project", &servers).unwrap();
+    assert!(delegation.matches_workspace("project"));
+    assert!(!delegation.matches_workspace("another-worktree"));
     assert_eq!(delegation.server().command.to_str(), Some("/some path/t3"));
     assert_eq!(delegation.server().args, ["acp-mcp-bridge"]);
 }
@@ -101,13 +127,16 @@ while ($line = [Console]::ReadLine()) {
         "env": [{"name":"PERI_MCP_FIXTURE_MARKER", "value":"session scope"}]
     }]))
     .unwrap();
-    let delegation = T3Delegation::from_servers(&servers).unwrap();
+    let delegation = T3Delegation::from_servers("project", &servers).unwrap();
     delegation.prepare().await;
     let tool = delegation.tool(DELEGATE).expect("bridge offered the tool");
-    let request = delegation_input(&json!({
-        "subagent_type": "general-purpose",
-        "prompt": "fixture child"
-    }))
+    let request = delegation_input(
+        &json!({
+            "subagent_type": "general-purpose",
+            "prompt": "fixture child"
+        }),
+        false,
+    )
     .unwrap();
     assert_eq!(tool.invoke(request).await.unwrap(), "task:fixture");
 }

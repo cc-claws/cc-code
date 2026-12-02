@@ -92,6 +92,7 @@ fn make_hook_session_config(
         register_runtime: None,
         deregister_runtime: None,
         background_registry: None,
+        subagent_profile: None,
         kernel: cc_agent::kernel::Kernel::default(),
     }
 }

@@ -10,7 +10,7 @@ pub use background::{
 };
 pub use built_in_agents::{get_built_in_agent, list_built_in_agents, BuiltInAgent};
 pub use skill_preload::SkillPreloadMiddleware;
-pub use tool::SubAgentTool;
+pub use tool::{fire_subagent_lifecycle_hooks_static, load_agent_definition, SubAgentTool};
 
 use parking_lot::RwLock;
 
@@ -545,7 +545,8 @@ pub fn scan_agents_with_extra_dirs(
     cwd: &str,
     extra_dirs: &[PathBuf],
 ) -> Vec<(String, String, String)> {
-    let mut dirs = vec![Path::new(cwd).join(".claude").join("agents")];
+    let cwd = Path::new(cwd);
+    let mut dirs = vec![cwd.join(".claude").join("agents"), cwd.join("agents")];
     if let Some(user_dir) = user_agents_dir() {
         dirs.push(user_dir);
     }
