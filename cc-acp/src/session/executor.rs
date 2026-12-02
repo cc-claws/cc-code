@@ -53,6 +53,8 @@ pub struct PromptResult {
     pub messages: Vec<BaseMessage>,
     /// Whether execution succeeded.
     pub ok: bool,
+    /// Agent-side failure message when `ok` is false (None on success).
+    pub failure: Option<String>,
     /// Why the prompt execution stopped.
     pub stop_reason: PromptStopReason,
     /// Recall items collected during execution (for next turn injection).
@@ -204,11 +206,12 @@ pub async fn execute_prompt(
     let kernel = match resolve_kernel(frozen.as_ref(), &peri_config) {
         Ok(kernel) => kernel,
         Err(error) => {
+            let message = format!("{error}，请显式切换到可用内核：cc / dsh / pi");
             event_sink
                 .push_event(
                     &session_id,
                     &ExecutorEvent::AgentExecutionFailed {
-                        message: format!("{error}，请显式切换到可用内核：cc / dsh / pi"),
+                        message: message.clone(),
                     },
                     0,
                 )
@@ -217,6 +220,7 @@ pub async fn execute_prompt(
             return PromptResult {
                 messages: history,
                 ok: false,
+                failure: Some(message),
                 stop_reason: PromptStopReason::EndTurn,
                 recall_items: incoming_recalls,
             };
@@ -362,6 +366,7 @@ pub async fn execute_prompt(
                     return PromptResult {
                         messages: result.messages,
                         ok: true,
+                        failure: None,
                         stop_reason: result.stop_reason,
                         recall_items: Vec::new(),
                     };
@@ -756,12 +761,13 @@ pub async fn execute_prompt(
         .await;
     drop(agent_executor);
 
-    let ok = result.is_ok();
-    if let Err(e) = &result {
-        error!(session_id = %session_id, error = %e, "Agent execution failed");
+    let failure = result.as_ref().err().map(|e| e.to_string());
+    let ok = failure.is_none();
+    if let Some(message) = &failure {
+        error!(session_id = %session_id, error = %message, "Agent execution failed");
         if let Some(tx) = event_tx.lock().unwrap().as_ref() {
             let _ = tx.send(ExecutorEvent::AgentExecutionFailed {
-                message: e.to_string(),
+                message: message.clone(),
             });
         }
     }
@@ -798,6 +804,7 @@ pub async fn execute_prompt(
     PromptResult {
         messages: agent_state.into_messages(),
         ok,
+        failure,
         stop_reason,
         recall_items,
     }
