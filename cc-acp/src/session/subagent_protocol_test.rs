@@ -340,3 +340,87 @@ fn test_non_web_tools_do_not_gain_variant() {
         "给 Grep 加 variant 会让它被误判成网搜"
     );
 }
+
+// ── 后台命令的客户端呈现 ────────────────────────────────────────────────────
+
+const BG_XML: &str = "<background-task-started><task-id>bg-1</task-id><command>npm run dev</command><output>/tmp/bg-1.log</output></background-task-started>";
+
+#[test]
+fn test_background_bash_marks_monitor_variant() {
+    let payload = payload_with(
+        "Bash",
+        json!({"command": "npm run dev", "run_in_background": true}),
+        None,
+    );
+    assert_eq!(
+        payload["update"]["rawInput"]["variant"], "monitor",
+        "客户端据此把命令认成持续运行的后台任务而非已结束的命令"
+    );
+}
+
+#[test]
+fn test_foreground_bash_has_no_monitor_variant() {
+    let payload = payload_with("Bash", json!({"command": "ls"}), None);
+    assert!(
+        payload["update"]["rawInput"].get("variant").is_none(),
+        "前台命令不能被标成 monitor"
+    );
+}
+
+#[test]
+fn test_background_start_xml_becomes_readable_summary() {
+    let payload = payload_with(
+        "Bash",
+        json!({"command": "npm run dev", "run_in_background": true}),
+        Some(json!(BG_XML)),
+    );
+    let output = &payload["update"]["rawOutput"];
+    let text = output
+        .as_str()
+        .expect("后台任务仍以文本形态下发，不谎报 exitCode");
+    assert!(
+        !text.contains("<background-task-started>"),
+        "协议标签必须去掉: {text}"
+    );
+    assert!(text.contains("npm run dev"), "保留命令");
+    assert!(text.contains("bg-1"), "保留任务 id");
+    assert!(text.contains("/tmp/bg-1.log"), "保留输出路径");
+}
+
+#[test]
+fn test_foreground_bash_still_structured() {
+    let payload = payload_with(
+        "Bash",
+        json!({"command": "false"}),
+        Some(json!(
+            "boom
+[Exit code: 3]"
+        )),
+    );
+    assert_eq!(payload["update"]["rawOutput"]["exitCode"], 3);
+}
+
+#[test]
+fn test_tui_path_keeps_raw_background_xml() {
+    // TUI 依赖这段 XML 渲染后台任务卡片：出站归一化必须只作用于 stdio。
+    let mut update = json!({
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "call-1",
+        "title": "Bash",
+        "status": "completed",
+        "rawOutput": BG_XML,
+    });
+    let parsed: agent_client_protocol::schema::SessionUpdate =
+        serde_json::from_value(update.clone()).expect("应可反序列化");
+    let tui = session_update_payload("sess-1", &parsed, None).expect("payload");
+    assert_eq!(
+        tui["update"]["rawOutput"], BG_XML,
+        "TUI 路径必须拿到未清理的原文，否则后台任务卡片会消失"
+    );
+
+    update["sessionUpdate"] = json!("tool_call_update");
+    let parsed: agent_client_protocol::schema::SessionUpdate =
+        serde_json::from_value(update).expect("应可反序列化");
+    let client = client_session_update_payload("sess-1", &parsed, None).expect("payload");
+    assert_ne!(client["update"]["rawOutput"], BG_XML, "客户端路径才做清理");
+}
