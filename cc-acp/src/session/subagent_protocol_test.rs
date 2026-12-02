@@ -103,6 +103,8 @@ async fn test_lifecycle_is_sent_once_with_preview_and_timeout() {
             timeout_secs: Some(3600),
             model: Some("test-model".into()),
             prompt: None,
+            parent_tool_call_id: None,
+            cwd: None,
         },
         100_000,
     )

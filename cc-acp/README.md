@@ -83,6 +83,12 @@ SDK (JSON-RPC)
 
 ## 关键概念
 
+### T3 Code 子任务
+
+在 T3 Code 的 **Local ACP command** 中将可执行文件设为 `cc-code`，参数填 `acp`。T3 Code 随会话传入的 `t3-code` MCP 提供 `delegate_task` 时，内置 `general-purpose` 子 agent 会在 T3 Code 中创建可展开的任务。任务继承父线程的 provider 和模型，T3 Code 负责展示运行过程、完成状态，并将结果送回主线程。
+
+Peri 专用 agent、上下文分叉、自定义目录和超时继续使用 Peri 执行器。ACP 客户端声明 `clientCapabilities.subagents` 时，可在子会话查看过程与终态。其余客户端会在原 `Agent` 工具调用中收到最终结果，主 agent 随即汇报结论。
+
 ### Frozen Data Flow
 
 会话内不可变数据在 `session/new` 时一次性捕获，收敛在单个结构体 `FrozenSessionData`（`session/executor.rs`）中：

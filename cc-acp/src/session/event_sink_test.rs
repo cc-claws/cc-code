@@ -1,4 +1,17 @@
 use super::*;
+
+#[test]
+fn child_tool_link_waits_for_both_announcement_and_tool_call() {
+    let mut links = ChildToolLinks::default();
+    assert!(links.tool_sent("call-before-child").is_none());
+    assert!(links.child_announced("call-before-child", "child-1"));
+
+    assert!(!links.child_announced("call-after-child", "child-2"));
+    assert_eq!(
+        links.tool_sent("call-after-child").as_deref(),
+        Some("child-2")
+    );
+}
 use cc_agent::messages::MessageId;
 
 #[derive(Default)]

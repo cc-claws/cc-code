@@ -3,8 +3,8 @@ use std::sync::Arc;
 use super::{
     auth_store::FileCredentialStore,
     client::{
-        build_authed_transport, build_http_transport, spawn_stdio_transport, ClientStatus,
-        McpClientHandle, McpClientPool, McpPoolError, McpServiceWrapper, OAuthStatus,
+        build_authed_transport, build_http_transport, spawn_stdio_process, spawn_stdio_transport,
+        ClientStatus, McpClientHandle, McpClientPool, McpPoolError, McpServiceWrapper, OAuthStatus,
         HTTP_CONNECT_TIMEOUT, SHUTDOWN_TIMEOUT, STDIO_CONNECT_TIMEOUT,
     },
     oauth_flow::{OAuthFlowEvent, OAuthFlowManager},
@@ -12,10 +12,45 @@ use super::{
 };
 
 impl McpClientPool {
+    /// Connect a client-supplied server without adding it to the project or user settings.
+    pub async fn connect_session_stdio(
+        server_name: &str,
+        command: String,
+        args: Vec<String>,
+        env: std::collections::HashMap<String, String>,
+    ) -> Result<Arc<Self>, McpPoolError> {
+        let pool = Arc::new(Self::new_pending());
+        pool.configs.write().insert(
+            server_name.to_string(),
+            super::config::McpServerConfig {
+                command: Some(command),
+                args: Some(args),
+                env: Some(env),
+                url: None,
+                headers: None,
+                oauth: None,
+                disabled: None,
+                source: None,
+            },
+        );
+        pool.reconnect_inner(server_name, None, true).await?;
+        Ok(pool)
+    }
+
     pub async fn reconnect(
         self: &Arc<Self>,
         server_name: &str,
         oauth_event_callback: Option<Box<dyn Fn(OAuthFlowEvent) + Send + Sync>>,
+    ) -> Result<(), McpPoolError> {
+        self.reconnect_inner(server_name, oauth_event_callback, false)
+            .await
+    }
+
+    async fn reconnect_inner(
+        self: &Arc<Self>,
+        server_name: &str,
+        oauth_event_callback: Option<Box<dyn Fn(OAuthFlowEvent) + Send + Sync>>,
+        literal_command: bool,
     ) -> Result<(), McpPoolError> {
         let server_config = self
             .configs
@@ -48,7 +83,17 @@ impl McpClientPool {
         let mut used_oauth = false;
         let result = match &tc {
             TransportConfig::Stdio { command, args, env } => {
-                match spawn_stdio_transport(command, args, env) {
+                let transport = if literal_command {
+                    // ACP command and args are literal, including executable paths with spaces.
+                    let mut process = tokio::process::Command::new(command);
+                    process.args(args);
+                    #[cfg(windows)]
+                    process.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+                    spawn_stdio_process(process, command, env)
+                } else {
+                    spawn_stdio_transport(command, args, env)
+                };
+                match transport {
                     Ok(t) => {
                         tokio::time::timeout(timeout, rmcp::service::serve_client((), t)).await
                     }

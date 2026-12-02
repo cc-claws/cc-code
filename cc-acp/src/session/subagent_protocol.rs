@@ -23,6 +23,11 @@ pub struct SubagentLifecycleNotification(pub Value);
 #[serde(transparent)]
 pub struct PeriAgentNotification(pub Value);
 
+#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcRequest)]
+#[request(method = "initialize", response = agent_client_protocol::schema::InitializeResponse)]
+#[serde(transparent)]
+pub struct RoutedInitializeRequest(pub Value);
+
 /// Preserve extensions that the SDK's standard structs otherwise discard.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonRpcRequest)]
 #[request(method = "session/prompt", response = agent_client_protocol::schema::PromptResponse)]
@@ -130,6 +135,8 @@ pub fn lifecycle_payload(session_id: &str, event: &AgentEvent) -> Option<Value> 
         // 指令全文：TUI 详细模式（Ctrl+O）用它展开 Prompt 卡片。
         // 漏掉此项时卡片会静默退化为只有 task_preview，且不会有编译期错误。
         ("prompt", "prompt"),
+        ("parent_tool_call_id", "parentToolCallId"),
+        ("cwd", "cwd"),
         ("total_steps", "totalSteps"),
         ("elapsed_ms", "elapsedMs"),
         ("is_error", "isError"),

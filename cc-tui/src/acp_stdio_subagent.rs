@@ -98,13 +98,23 @@ pub(super) async fn execute_turn(
     // 并把同一个句柄交给 AgentPool，工具与 worktree 中间件才共享切换结果。
     // 缺这一步时 stdio 会话每轮都会退回 session/new 时的初始目录。
     let cwd = cc_agent::session_cwd::current(&session_cwd);
-    pool.lock().session_cwd = Some(Arc::clone(&session_cwd));
+    let supports_subagents = ctx.client.read().subagents;
+    let t3_delegation = {
+        let mut pool = pool.lock();
+        pool.session_cwd = Some(Arc::clone(&session_cwd));
+        pool.wait_for_subagents = !supports_subagents;
+        pool.t3_delegation.clone()
+    };
+    if let Some(delegation) = t3_delegation {
+        delegation.prepare().await;
+    }
     let history_len = history.len();
     let history_ids: Vec<_> = history.iter().map(BaseMessage::id).collect();
     let broker: Arc<dyn cc_agent::interaction::UserInteractionBroker> =
         Arc::new(AcpPermissionBroker::new(cx.clone(), sid.to_string().into()));
     let sink = Arc::new(
         StdioEventSink::new(cx, sid.to_string().into())
+            .with_child_sessions(supports_subagents)
             .with_background_results(sender)
             .with_background_registry(Arc::clone(&registry)),
     );

@@ -10,7 +10,9 @@ use agent_client_protocol::schema::{
     ToolCallUpdateFields,
 };
 use agent_client_protocol::{Client, ConnectionTo};
-use cc_acp::session::subagent_protocol::{RoutedCancelNotification, RoutedPromptRequest};
+use cc_acp::session::subagent_protocol::{
+    RoutedCancelNotification, RoutedInitializeRequest, RoutedPromptRequest,
+};
 use cc_agent::messages::{BaseMessage, ContentBlock as PeriContentBlock, MessageContent};
 
 #[path = "acp_stdio_subagent.rs"]
@@ -40,6 +42,7 @@ struct SessionInfo {
 }
 
 struct StdioContext {
+    client: parking_lot::RwLock<StdioClientCapabilities>,
     provider: parking_lot::RwLock<cc_tui::app::agent::LlmProvider>,
     peri_config: parking_lot::RwLock<cc_tui::config::PeriConfig>,
     permission_mode: Arc<cc_middlewares::prelude::SharedPermissionMode>,
@@ -59,6 +62,30 @@ struct StdioContext {
     langfuse_session: Option<Arc<cc_acp::langfuse::LangfuseSession>>,
     config_path: std::path::PathBuf,
     config_update_lock: tokio::sync::Mutex<()>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct StdioClientCapabilities {
+    subagents: bool,
+    t3_code: bool,
+}
+
+impl StdioContext {
+    fn set_t3_mcp(&self, session_id: &str, servers: &[agent_client_protocol::schema::McpServer]) {
+        let delegation = if self.client.read().t3_code {
+            cc_acp::session::t3_delegation::T3Delegation::from_servers(servers)
+        } else {
+            None
+        };
+        if let Some(session) = self.sessions.read().get(session_id) {
+            let mut pool = session.agent_pool.lock();
+            if pool.t3_delegation.as_ref().map(|d| d.server())
+                != delegation.as_ref().map(|d| d.server())
+            {
+                pool.t3_delegation = delegation;
+            }
+        }
+    }
 }
 
 fn publish_stdio_kernel(ctx: &StdioContext, session_id: &str, kernel: cc_agent::kernel::Kernel) {
@@ -602,6 +629,7 @@ pub async fn run_acp_stdio(cwd: String) -> anyhow::Result<()> {
 
     // 构建共享的 ServerContext，所有请求处理器通过 Arc 共享
     let ctx = Arc::new(StdioContext {
+        client: Default::default(),
         provider: parking_lot::RwLock::new(provider),
         peri_config: parking_lot::RwLock::new(peri_config),
         permission_mode,
@@ -648,9 +676,23 @@ pub async fn run_acp_stdio(cwd: String) -> anyhow::Result<()> {
         .name("cc-acp")
         // ── initialize ──
         .on_receive_request(
-            async move |_req: InitializeRequest, responder, _cx| {
-                tracing::info!("ACP initialize");
-                responder.respond(dispatch::build_initialize_response())
+            {
+                let ctx = ctx_clone.clone();
+                async move |req: RoutedInitializeRequest, responder, _cx| {
+                    let subagents = req.0["clientCapabilities"]["subagents"].is_object();
+                    let capabilities = match serde_json::from_value::<InitializeRequest>(req.0) {
+                        Ok(request) => StdioClientCapabilities {
+                            subagents,
+                            t3_code: request.client_info.is_some_and(|info| info.name == "t3-code"),
+                        },
+                        Err(error) => return responder.respond_with_error(
+                            agent_client_protocol::Error::invalid_params().data(error.to_string()),
+                        ),
+                    };
+                    *ctx.client.write() = capabilities;
+                    tracing::info!("ACP initialize");
+                    responder.respond(dispatch::build_initialize_response())
+                }
             },
             agent_client_protocol::on_receive_request!(),
         )
@@ -712,6 +754,7 @@ pub async fn run_acp_stdio(cwd: String) -> anyhow::Result<()> {
                             },
                         );
                     }
+                    ctx.set_t3_mcp(&sid, &req.mcp_servers);
                     tracing::info!(session_id = %sid, skill_count = skills.len(), "ACP session created with ThreadStore");
                     let modes = build_mode_state(&ctx.permission_mode);
                     let models = {
@@ -998,6 +1041,7 @@ pub async fn run_acp_stdio(cwd: String) -> anyhow::Result<()> {
                     let sid = req.session_id.0.to_string();
                     match resume_session(&ctx, &sid).await {
                         Ok(()) => {
+                            ctx.set_t3_mcp(&sid, &req.mcp_servers);
                             let _ = responder.respond(ResumeSessionResponse::new());
                         }
                         Err(error) => {
@@ -1090,6 +1134,7 @@ pub async fn run_acp_stdio(cwd: String) -> anyhow::Result<()> {
                         }
                     }
 
+                    ctx.set_t3_mcp(&sid, &req.mcp_servers);
                     let modes = build_mode_state(&ctx.permission_mode);
                     let models = {
                         let p = ctx.provider.read();
@@ -1213,6 +1258,7 @@ pub async fn run_acp_stdio(cwd: String) -> anyhow::Result<()> {
                         );
                     }
 
+                    ctx.set_t3_mcp(&new_session_id, &req.mcp_servers);
                     let resp = ForkSessionResponse::new(SessionId::new(new_session_id));
                     let _ = responder.respond(resp);
                     Ok(())

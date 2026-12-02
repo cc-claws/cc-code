@@ -4,18 +4,17 @@
 //! execution events differently. [`EventSink`] abstracts this so the core
 //! prompt execution logic can live in `cc-acp`.
 
-use std::sync::Arc;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use async_trait::async_trait;
 use cc_agent::agent::events::AgentEvent as ExecutorEvent;
 use serde_json::{json, Value};
 use tracing::{debug, error};
 
-use agent_client_protocol::schema::ContentBlock;
-
-use super::child_session::{
-    lifecycle_state, reroute_to_child, subagent_update, ChildSessionRegistry,
-};
+use super::child_session::{reroute_to_child, ChildSessionRegistry};
 use super::subagent_protocol::{
     client_session_update_payload, enrich_lifecycle, lifecycle_payload, session_update_payload,
     PeriAgentNotification, RoutedSessionNotification, SubagentLifecycleNotification,
@@ -84,30 +83,9 @@ impl TransportEventSink {
     /// started 首次宣告建立子会话；stopped 宣告终态并释放映射。通知的
     /// `sessionId` 是父会话，`update.sessionId` 才是子会话。
     async fn announce_child_state(&self, session_id: &str, payload: &Value) {
-        let (Some(kind), Some(instance_id)) = (
-            payload.get("event").and_then(Value::as_str),
-            payload.get("instanceId").and_then(Value::as_str),
-        ) else {
+        let Some(update) = self.child_sessions.lifecycle_update(session_id, payload) else {
             return;
         };
-        let Some((state, stop_reason)) = lifecycle_state(
-            kind,
-            payload
-                .get("isError")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-        ) else {
-            return;
-        };
-        let child_session_id = self.child_sessions.session_id_for(session_id, instance_id);
-        let first = self.child_sessions.mark_announced(instance_id);
-        if state == "completed" || state == "failed" {
-            self.child_sessions.remove(instance_id);
-        }
-        if !first {
-            return;
-        }
-        let update = subagent_update(&child_session_id, state, stop_reason);
         let params = json!({ "sessionId": session_id, "update": update });
         if let Err(e) = self
             .transport
@@ -241,27 +219,56 @@ pub struct StdioEventSink {
     background_results:
         Option<tokio::sync::mpsc::UnboundedSender<cc_agent::agent::events::BackgroundTaskResult>>,
     background_registry: Option<std::sync::Arc<cc_middlewares::BackgroundTaskRegistry>>,
-    /// 子 agent 的流式正文按实例聚合，收尾时一次性发出。
-    ///
-    /// stdio 客户端拿不到 `_peri.sourceAgentId`，无法把 chunk 路由到独立子视口：
-    /// 逐条下发会与主 agent 正文互相穿插，读起来断断续续；turn 结束后零散到达的
-    /// chunk 还会被客户端当作「后台工作仍在推进」的证据，反复唤醒新轮次。
-    /// 子 agent → ACP 子会话映射（`subagent_update` + 按 sessionId 路由）。
-    child_sessions: Arc<ChildSessionRegistry>,
-    /// stdio 会话 id：子会话 id 从它派生。
-    parent_session_id: String,
+    child_sessions: Option<StdioChildSessions>,
+}
+
+#[derive(Default)]
+struct StdioChildSessions {
+    registry: ChildSessionRegistry,
+    tool_links: parking_lot::Mutex<ChildToolLinks>,
+}
+
+#[derive(Default)]
+struct ChildToolLinks {
+    // Parent tools and child events are drained by different pumps. Link once both are known.
+    sent_calls: HashSet<String>,
+    waiting_children: HashMap<String, String>,
+}
+
+impl ChildToolLinks {
+    fn tool_sent(&mut self, call_id: &str) -> Option<String> {
+        let child = self.waiting_children.remove(call_id);
+        if child.is_none() {
+            self.sent_calls.insert(call_id.to_string());
+        }
+        child
+    }
+
+    fn child_announced(&mut self, call_id: &str, child: &str) -> bool {
+        if self.sent_calls.remove(call_id) {
+            true
+        } else {
+            self.waiting_children
+                .insert(call_id.to_string(), child.to_string());
+            false
+        }
+    }
 }
 
 impl StdioEventSink {
     pub fn new(cx: ConnectionTo<Client>, session_id: SdkSessionId) -> Self {
         Self {
-            parent_session_id: session_id.0.to_string(),
             cx,
             session_id,
             background_results: None,
             background_registry: None,
-            child_sessions: Arc::new(ChildSessionRegistry::new()),
+            child_sessions: None,
         }
+    }
+
+    pub fn with_child_sessions(mut self, supported: bool) -> Self {
+        self.child_sessions = supported.then(StdioChildSessions::default);
+        self
     }
 
     pub fn with_background_results(
@@ -288,12 +295,10 @@ impl StdioEventSink {
         }
     }
 
-    /// 下发扩展 update（原生 JSON，绕过 SDK 强类型）。
-    ///
-    /// `subagent_update` 等自定义 update 不在 SDK 枚举里，客户端按未知值兜底解码。
-    fn send_update_value(&self, update: Value) {
+    /// These ACP updates are newer than the SDK's typed schema.
+    fn send_update_value(&self, session_id: &str, update: Value) {
         let notif = json!({
-            "sessionId": self.session_id.0,
+            "sessionId": session_id,
             "update": update,
         });
         if let Err(e) = self.cx.send_notification(RoutedSessionNotification(notif)) {
@@ -301,46 +306,47 @@ impl StdioEventSink {
         }
     }
 
-    /// 子 agent 生命周期 → `subagent_update`（客户端按未知 update 兜底解码）。
     fn announce_child_state(&self, payload: &Value) {
-        let (Some(kind), Some(instance_id)) = (
-            payload.get("event").and_then(Value::as_str),
-            payload.get("instanceId").and_then(Value::as_str),
-        ) else {
+        let Some(children) = &self.child_sessions else {
             return;
         };
-        let Some((state, stop_reason)) = lifecycle_state(
-            kind,
-            payload
-                .get("isError")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-        ) else {
+        let parent = self.session_id.0.as_ref();
+        let Some(update) = children.registry.lifecycle_update(parent, payload) else {
             return;
         };
-        let child_session_id = self
-            .child_sessions
-            .session_id_for(&self.parent_session_id, instance_id);
-        let first = self.child_sessions.mark_announced(instance_id);
-        if state == "completed" || state == "failed" {
-            self.child_sessions.remove(instance_id);
+        let child = update["sessionId"].as_str().unwrap_or_default().to_string();
+        self.send_update_value(parent, update);
+        if payload["event"] == "started" {
+            let call_id = payload["parentToolCallId"].as_str();
+            if let Some(call_id) = call_id {
+                if children.tool_links.lock().child_announced(call_id, &child) {
+                    self.send_child_tool_link(parent, call_id, &child);
+                }
+            }
+            if let Some(prompt) = payload["prompt"].as_str() {
+                self.send_update_value(
+                    &child,
+                    json!({
+                        "sessionUpdate": "session_message",
+                        "messageId": call_id.unwrap_or(&child),
+                        "senderSessionId": parent,
+                        "recipientSessionId": child,
+                        "content": [{"type": "text", "text": prompt}],
+                    }),
+                );
+            }
         }
-        if !first {
-            return;
-        }
-        let update = subagent_update(&child_session_id, state, stop_reason);
-        self.send_update_value(update);
     }
-}
 
-/// 取 `AgentMessageChunk` 的文本；其他更新（思考、工具、用量）不参与路由。
-fn session_update_text(update: &SessionUpdate) -> Option<&str> {
-    match update {
-        SessionUpdate::AgentMessageChunk(chunk) => match &chunk.content {
-            ContentBlock::Text(text) => Some(text.text.as_str()),
-            _ => None,
-        },
-        _ => None,
+    fn send_child_tool_link(&self, parent: &str, call_id: &str, child: &str) {
+        self.send_update_value(
+            parent,
+            json!({
+                "sessionUpdate": "tool_call_update",
+                "toolCallId": call_id,
+                "content": [{"type": "session", "sessionId": child}],
+            }),
+        );
     }
 }
 
@@ -365,7 +371,6 @@ impl EventSink for StdioEventSink {
     async fn push_event(&self, session_id: &str, event: &ExecutorEvent, context_window: u32) {
         if let Some(mut payload) = lifecycle_payload(session_id, event) {
             enrich_lifecycle(&mut payload, self.background_registry.as_deref());
-            // 面向标准 ACP 客户端宣告子会话状态（T3 据此建立子会话）。
             self.announce_child_state(&payload);
             if let Err(e) = self
                 .cx
@@ -382,32 +387,23 @@ impl EventSink for StdioEventSink {
         }
         let mapped = map_stdio_event(event, context_window);
         for m in mapped {
-            // 子 agent 的正文以子会话 id 实时下发（客户端按 sessionId 路由进子会话），
-            // 不再与主 agent 正文交错；工具进度仍按 stdio 口径丢弃。
-            if let Some(source) = m.source_agent_id.as_deref() {
-                let child = self
-                    .child_sessions
-                    .session_id_for(&self.parent_session_id, source);
-                for update in &m.updates {
-                    if session_update_text(update).is_some() {
-                        if let Ok(value) = serde_json::to_value(update) {
-                            let mut payload = json!({ "sessionId": session_id, "update": value });
-                            reroute_to_child(&mut payload, &child);
-                            if let Err(e) = self
-                                .cx
-                                .send_notification(RoutedSessionNotification(payload))
-                            {
-                                error!(error = %e, "StdioEventSink: failed to send child update");
-                            }
-                        }
-                    }
+            let child_session_id = match m.source_agent_id.as_deref() {
+                Some(source) => {
+                    let Some(child) = self
+                        .child_sessions
+                        .as_ref()
+                        .and_then(|children| children.registry.announced_session_id(source))
+                    else {
+                        continue;
+                    };
+                    Some(child)
                 }
-                continue;
-            }
+                None => None,
+            };
             for update in m.updates {
                 // stdio 面向外部客户端，需要形状归一（TUI 不走这里）。
                 let payload = match client_session_update_payload(
-                    session_id,
+                    child_session_id.as_deref().unwrap_or(session_id),
                     &update,
                     m.source_agent_id.as_deref(),
                 ) {
@@ -424,8 +420,16 @@ impl EventSink for StdioEventSink {
                     error!(error = %e, "StdioEventSink: failed to send SessionNotification");
                     break;
                 }
+                if let (None, Some(children), SessionUpdate::ToolCall(call)) =
+                    (&child_session_id, &self.child_sessions, &update)
+                {
+                    let call_id = call.tool_call_id.0.as_ref();
+                    if let Some(child) = children.tool_links.lock().tool_sent(call_id) {
+                        self.send_child_tool_link(session_id, call_id, &child);
+                    }
+                }
             }
-            if m.forward_to_tui {
+            if m.forward_to_tui && child_session_id.is_none() {
                 if let Ok(event_json) = serde_json::to_string(event) {
                     let _ = self.cx.send_notification(PeriAgentNotification(json!({
                         "sessionId": session_id,

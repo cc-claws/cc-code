@@ -26,6 +26,45 @@ impl ReactLLM for EchoLLM {
     }
 }
 
+#[tokio::test]
+async fn attached_subagent_returns_result_in_the_tool_call_once() {
+    let dir = tempdir().unwrap();
+    let (notification_tx, mut notifications) = tokio::sync::mpsc::unbounded_channel();
+    let (event_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    let registry = Arc::new(crate::subagent::BackgroundTaskRegistry::new(
+        notification_tx,
+    ));
+    let tool = SubAgentTool::new(
+        Arc::new(vec![]),
+        None,
+        Arc::new(|_| Box::new(EchoLLM)),
+        dir.path().to_string_lossy().into_owned(),
+    )
+    .with_background_registry(registry.clone())
+    .with_bg_event_sender(event_tx)
+    .with_attached_result(true);
+
+    let output = tool
+        .invoke(serde_json::json!({"subagent_type": "general-purpose", "prompt": "verify"}))
+        .await
+        .unwrap();
+    assert!(output.contains("echo: verify"), "{output}");
+    assert_eq!(registry.active_count(), 0);
+    assert!(notifications.try_recv().is_err());
+    let mut stopped = false;
+    while let Ok(event) = events.try_recv() {
+        assert!(!matches!(
+            event,
+            cc_agent::agent::events::AgentEvent::BackgroundTaskCompleted(_)
+        ));
+        stopped |= matches!(
+            event,
+            cc_agent::agent::events::AgentEvent::SubagentStopped { .. }
+        );
+    }
+    assert!(stopped);
+}
+
 fn make_tool(name: &'static str) -> Arc<dyn BaseTool> {
     struct DummyTool(&'static str);
 

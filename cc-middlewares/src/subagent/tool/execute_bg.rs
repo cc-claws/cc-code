@@ -166,7 +166,7 @@ impl super::SubAgentTool {
                 &cwd,
                 super::build_agent::AgentBuildOptions {
                     fork: is_fork,
-                    cascade_cancel: false,
+                    cascade_cancel: self.attached_result,
                     // 记录分叉点：历史里能看出这条 fork 线程从父线程哪条消息长出来
                     snapshot_at_message_id: parent_messages
                         .as_ref()
@@ -234,6 +234,8 @@ impl super::SubAgentTool {
         let task_prompt = prompt.clone();
         // 先原子注册，再打开启动闸门；快速完成和并发抢槽不会生成幽灵任务。
         let (start_tx, start_rx) = tokio::sync::oneshot::channel();
+        let (result_tx, result_rx) = tokio::sync::oneshot::channel();
+        let attached_result = self.attached_result;
         let handle = tokio::spawn(async move {
             if start_rx.await.is_err() {
                 return;
@@ -325,7 +327,7 @@ impl super::SubAgentTool {
                 duration_ms: start.elapsed().as_millis() as u64,
                 child_thread_id: Some(spawn_thread.clone()),
             };
-            spawn_registry.complete(&spawn_id, result.clone());
+            spawn_registry.complete_with_notification(&spawn_id, result.clone(), !attached_result);
             if let Some(store) = store {
                 let stopped = spawn_registry
                     .status(&spawn_id)
@@ -352,10 +354,14 @@ impl super::SubAgentTool {
             };
             if let Some(sender) = &sender {
                 let _ = sender.send(stopped);
-                let _ = sender.send(AgentEvent::BackgroundTaskCompleted(result.clone()));
+                if !attached_result {
+                    let _ = sender.send(AgentEvent::BackgroundTaskCompleted(result.clone()));
+                }
             } else if let Some(handler) = fallback {
                 handler.on_event(stopped);
-                handler.on_event(AgentEvent::BackgroundTaskCompleted(result.clone()));
+                if !attached_result {
+                    handler.on_event(AgentEvent::BackgroundTaskCompleted(result.clone()));
+                }
             }
             fire_subagent_lifecycle_hooks_static(
                 &hooks,
@@ -368,6 +374,9 @@ impl super::SubAgentTool {
                 sender.clone(),
             )
             .await;
+            if attached_result {
+                let _ = result_tx.send(result);
+            }
         });
         if let Err(error) = registry.register(BackgroundTask {
             id: task_id.clone(),
@@ -396,6 +405,11 @@ impl super::SubAgentTool {
             timeout_secs,
             model,
             prompt: Some(prompt.clone()),
+            parent_tool_call_id: cc_agent::tools::ToolInvocationContext::current()
+                .map(|invocation| invocation.tool_call_id),
+            cwd: std::path::Path::new(&cwd)
+                .is_absolute()
+                .then(|| cwd.clone()),
         };
         // 与过程事件同一发送通道，开始事件必定排在首个增量之前。
         if let Some(sender) = &self.bg_event_sender {
@@ -415,6 +429,15 @@ impl super::SubAgentTool {
         )
         .await;
         let _ = start_tx.send(());
+        if attached_result {
+            let result = result_rx.await?;
+            let report = result.to_notification();
+            return if result.success {
+                Ok(report)
+            } else {
+                Err(report.into())
+            };
+        }
         // 只描述**真实存在**的管理方式：本工具没有 action/task_id 参数（曾经的提示让模型
         // 去调 `Agent(action="cancel")`，而 schema 里根本没有该参数，模型照做只会报错）。
         Ok(format!(

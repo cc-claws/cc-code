@@ -494,6 +494,8 @@ fn test_subagent_started_is_tui_only() {
             timeout_secs: None,
             model: None,
             prompt: None,
+            parent_tool_call_id: None,
+            cwd: None,
         },
         "SubagentStarted",
     );

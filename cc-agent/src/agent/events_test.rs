@@ -104,6 +104,8 @@ fn test_subagent_started_serde_roundtrip() {
         timeout_secs: None,
         model: None,
         prompt: None,
+        parent_tool_call_id: None,
+        cwd: None,
     };
     let json = serde_json::to_string(&ev).unwrap();
     assert!(json.contains(r#""type":"subagent_started""#));
