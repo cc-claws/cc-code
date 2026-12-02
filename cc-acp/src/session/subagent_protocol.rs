@@ -52,10 +52,36 @@ pub fn session_update_payload(
     source_agent_id: Option<&str>,
 ) -> Result<Value, serde_json::Error> {
     let mut payload = json!({ "sessionId": session_id, "update": serde_json::to_value(update)? });
+    if let Some(obj) = payload.get_mut("update").and_then(Value::as_object_mut) {
+        inject_tool_name(obj);
+    }
     if let Some(source) = source_agent_id {
         payload["_peri"] = source_metadata(source);
     }
     Ok(payload)
+}
+
+/// 补发工具的**程序名** `name`。
+///
+/// ACP 的 `ToolCall.name` 是 spec 未定稿（UNSTABLE）的可选字段，我们依赖的
+/// `agent-client-protocol-schema` 0.12 结构里没有它，序列化时不会出现；而客户端
+/// 判断工具语义时读的正是它而不是 `title`。典型后果：T3 用
+/// `tool.data.name === "Agent"` 识别子 agent，缺 `name` 就识别不出来，Agent 退化成
+/// 普通工具卡片。`title` 在我们的映射里始终是工具名，直接复用它。
+fn inject_tool_name(update: &mut serde_json::Map<String, Value>) {
+    let kind = update
+        .get("sessionUpdate")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if kind != "tool_call" && kind != "tool_call_update" {
+        return;
+    }
+    if update.contains_key("name") {
+        return;
+    }
+    if let Some(title) = update.get("title").and_then(Value::as_str) {
+        update.insert("name".to_string(), Value::String(title.to_string()));
+    }
 }
 
 /// Lifecycle notifications have one authoritative route; never also send the raw event.

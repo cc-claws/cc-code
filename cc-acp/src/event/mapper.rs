@@ -322,9 +322,10 @@ pub(crate) fn infer_tool_kind(name: &str) -> ToolKind {
         "Read" => ToolKind::Read,
         "Write" | "Edit" => ToolKind::Edit,
         "Bash" => ToolKind::Execute,
-        // 子 agent 本身不是文件改动（没有路径），但会执行任务并可能改文件：
-        // 映射成 Execute 让审批策略走「非只读、需询问」分支，而不是降到 other。
-        "Agent" | "Task" => ToolKind::Execute,
+        // 子 agent 既不是文件改动也没有命令：落到 Other（序列化时省略）。
+        // 客户端靠 `name == "Agent"` 识别成子会话（见 session::subagent_protocol
+        // 的 inject_tool_name），不会依赖这个 kind；映射成 Execute 反而会让
+        // 不认识 name 的客户端把它渲染成一张空的命令卡片。
         "Grep" | "Glob" => ToolKind::Search,
         "WebFetch" | "WebSearch" => ToolKind::Fetch,
         _ => ToolKind::Other,

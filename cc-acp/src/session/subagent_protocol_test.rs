@@ -174,3 +174,72 @@ fn test_unknown_child_and_empty_mailbox_messages_are_rejected() {
         );
     }
 }
+
+// ── 工具程序名 `name` 注入 ──────────────────────────────────────────────────
+
+fn tool_call_update(session_update: &str, title: Option<&str>) -> serde_json::Value {
+    let mut update = json!({
+        "sessionUpdate": session_update,
+        "toolCallId": "call-1",
+        "status": "in_progress",
+    });
+    if let Some(title) = title {
+        update["title"] = json!(title);
+    }
+    update
+}
+
+/// 把 JSON 走一遍真实的 payload 构造路径。
+fn payload_of(update: serde_json::Value) -> serde_json::Value {
+    let parsed: agent_client_protocol::schema::SessionUpdate =
+        serde_json::from_value(update).expect("update 应可反序列化");
+    session_update_payload("sess-1", &parsed, None).expect("payload 应可构造")
+}
+
+#[test]
+fn test_tool_call_carries_programmatic_name() {
+    for session_update in ["tool_call", "tool_call_update"] {
+        let payload = payload_of(tool_call_update(session_update, Some("Agent")));
+        assert_eq!(
+            payload["update"]["name"], "Agent",
+            "{session_update} 必须补发 name：客户端按 name 而非 title 判断工具语义"
+        );
+    }
+}
+
+#[test]
+fn test_agent_tool_name_enables_subagent_recognition() {
+    // T3 的判定是 `tool.data.name === "Agent"`，缺 name 就退化成普通工具卡片。
+    let payload = payload_of(tool_call_update("tool_call", Some("Agent")));
+    assert_eq!(payload["update"]["name"], "Agent");
+    assert!(
+        payload["update"].get("kind").is_none() || payload["update"]["kind"] == "other",
+        "Agent 不应声明 execute：不认识 name 的客户端会渲染成空命令卡片"
+    );
+}
+
+#[test]
+fn test_non_tool_updates_do_not_gain_name() {
+    let update = json!({
+        "sessionUpdate": "agent_message_chunk",
+        "content": {"type": "text", "text": "hi"},
+    });
+    let payload = payload_of(update);
+    assert!(
+        payload["update"].get("name").is_none(),
+        "只有工具类 update 才补 name"
+    );
+}
+
+#[test]
+fn test_name_falls_back_to_title_when_schema_drops_it() {
+    // 我们依赖的 schema 0.12 没有 `name` 字段，入站 JSON 里的 name 会在反序列化时
+    // 被丢弃；因此必须从 title 兜底，否则出站报文的 name 永远缺失。
+    let mut update = tool_call_update("tool_call", Some("Agent"));
+    update["name"] = json!("DroppedBySchema");
+    let payload = payload_of(update);
+    assert_eq!(
+        payload["update"]["name"], "Agent",
+        "schema 丢弃入站 name 后，应从 title 补回工具名"
+    );
+}
