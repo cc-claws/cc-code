@@ -609,8 +609,23 @@
             }))
             .unwrap();
         assert_eq!(snapshot.old_content.as_deref(), Some("old content"));
-        assert!(tool
+
+        // 单编辑同样要采集快照：ACP 客户端只能靠 oldText 画出删除行，
+        // 工具结果里只有 "Added 1 line to ..." 摘要，无法反推原文。
+        let single = tool
             .file_snapshot(&serde_json::json!({"file_path": "f.txt", "old_string": "old"}))
+            .expect("单编辑必须提供执行前快照");
+        assert_eq!(single.old_content.as_deref(), Some("old content"));
+
+        // 文件不存在时仍返回快照（old_content 为 None），标记为新建。
+        let missing = tool
+            .file_snapshot(&serde_json::json!({"file_path": "absent.txt", "old_string": "x"}))
+            .expect("缺失文件也应返回快照结构");
+        assert!(missing.old_content.is_none());
+
+        // 没有路径时无从采集。
+        assert!(tool
+            .file_snapshot(&serde_json::json!({"old_string": "old"}))
             .is_none());
     }
 
