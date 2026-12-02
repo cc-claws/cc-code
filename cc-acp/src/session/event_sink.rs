@@ -4,13 +4,18 @@
 //! execution events differently. [`EventSink`] abstracts this so the core
 //! prompt execution logic can live in `cc-acp`.
 
+use std::sync::Arc;
+
 use async_trait::async_trait;
 use cc_agent::agent::events::AgentEvent as ExecutorEvent;
-use serde_json::json;
+use serde_json::{json, Value};
 use tracing::{debug, error};
 
-use agent_client_protocol::schema::{ContentBlock, ContentChunk, TextContent};
+use agent_client_protocol::schema::ContentBlock;
 
+use super::child_session::{
+    lifecycle_state, reroute_to_child, subagent_update, ChildSessionRegistry,
+};
 use super::subagent_protocol::{
     enrich_lifecycle, lifecycle_payload, session_update_payload, PeriAgentNotification,
     RoutedSessionNotification, SubagentLifecycleNotification,
@@ -44,6 +49,8 @@ pub struct TransportEventSink {
     background_registry: Option<std::sync::Arc<cc_middlewares::BackgroundTaskRegistry>>,
     session_cwd: Option<cc_agent::session_cwd::SessionCwd>,
     notified_cwd: tokio::sync::Mutex<String>,
+    /// 子 agent → ACP 子会话映射，供客户端展开子 agent 对话。
+    child_sessions: Arc<ChildSessionRegistry>,
 }
 
 impl TransportEventSink {
@@ -53,6 +60,7 @@ impl TransportEventSink {
             background_registry: None,
             session_cwd: None,
             notified_cwd: tokio::sync::Mutex::new(String::new()),
+            child_sessions: Arc::new(ChildSessionRegistry::new()),
         }
     }
 
@@ -69,6 +77,45 @@ impl TransportEventSink {
         self.notified_cwd = tokio::sync::Mutex::new(cc_agent::session_cwd::current(&cwd));
         self.session_cwd = Some(cwd);
         self
+    }
+
+    /// 子 agent 生命周期 → `subagent_update` 通知（客户端按未知 update 兜底解码）。
+    ///
+    /// started 首次宣告建立子会话；stopped 宣告终态并释放映射。通知的
+    /// `sessionId` 是父会话，`update.sessionId` 才是子会话。
+    async fn announce_child_state(&self, session_id: &str, payload: &Value) {
+        let (Some(kind), Some(instance_id)) = (
+            payload.get("event").and_then(Value::as_str),
+            payload.get("instanceId").and_then(Value::as_str),
+        ) else {
+            return;
+        };
+        let Some((state, stop_reason)) = lifecycle_state(
+            kind,
+            payload
+                .get("isError")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        ) else {
+            return;
+        };
+        let child_session_id = self.child_sessions.session_id_for(session_id, instance_id);
+        let first = self.child_sessions.mark_announced(instance_id);
+        if state == "completed" || state == "failed" {
+            self.child_sessions.remove(instance_id);
+        }
+        if !first {
+            return;
+        }
+        let update = subagent_update(&child_session_id, state, stop_reason);
+        let params = json!({ "sessionId": session_id, "update": update });
+        if let Err(e) = self
+            .transport
+            .send_notification("session/update", params)
+            .await
+        {
+            error!(error = %e, "announce_child_state: send failed");
+        }
     }
 
     async fn notify_cwd_changed(&self, session_id: &str) {
@@ -107,6 +154,7 @@ impl EventSink for TransportEventSink {
         self.notify_cwd_changed(session_id).await;
         if let Some(mut payload) = lifecycle_payload(session_id, event) {
             enrich_lifecycle(&mut payload, self.background_registry.as_deref());
+            self.announce_child_state(session_id, &payload).await;
             let _ = self
                 .transport
                 .send_notification("peri/subagent_lifecycle", payload)
@@ -116,9 +164,15 @@ impl EventSink for TransportEventSink {
         let mapped = map_event(event, context_window);
 
         for m in mapped {
-            // 1. session/update — standard ACP notifications
+            // 1. session/update — standard ACP notifications。
+            // 子 agent 的内容改写到子会话名下（客户端按 sessionId 路由进子会话），
+            // 未宣告的子会话先跳过 standard 流，等待 started 宣告后才有归属。
+            let child_route = m
+                .source_agent_id
+                .as_deref()
+                .map(|id| self.child_sessions.session_id_for(session_id, id));
             for update in m.updates {
-                let payload =
+                let mut payload =
                     match session_update_payload(session_id, &update, m.source_agent_id.as_deref())
                     {
                         Ok(p) => p,
@@ -127,6 +181,9 @@ impl EventSink for TransportEventSink {
                             continue;
                         }
                     };
+                if let Some(child) = &child_route {
+                    reroute_to_child(&mut payload, child);
+                }
                 let _ = self
                     .transport
                     .send_notification("session/update", payload)
@@ -189,17 +246,21 @@ pub struct StdioEventSink {
     /// stdio 客户端拿不到 `_peri.sourceAgentId`，无法把 chunk 路由到独立子视口：
     /// 逐条下发会与主 agent 正文互相穿插，读起来断断续续；turn 结束后零散到达的
     /// chunk 还会被客户端当作「后台工作仍在推进」的证据，反复唤醒新轮次。
-    child_streams: std::sync::Mutex<ChildStreamBuffer>,
+    /// 子 agent → ACP 子会话映射（`subagent_update` + 按 sessionId 路由）。
+    child_sessions: Arc<ChildSessionRegistry>,
+    /// stdio 会话 id：子会话 id 从它派生。
+    parent_session_id: String,
 }
 
 impl StdioEventSink {
     pub fn new(cx: ConnectionTo<Client>, session_id: SdkSessionId) -> Self {
         Self {
+            parent_session_id: session_id.0.to_string(),
             cx,
             session_id,
             background_results: None,
             background_registry: None,
-            child_streams: std::sync::Mutex::new(ChildStreamBuffer::default()),
+            child_sessions: Arc::new(ChildSessionRegistry::new()),
         }
     }
 
@@ -227,86 +288,52 @@ impl StdioEventSink {
         }
     }
 
-    /// 子 agent 的流式正文先按实例攒起来，不下发。
+    /// 下发扩展 update（原生 JSON，绕过 SDK 强类型）。
     ///
-    /// 只收 `AgentMessageChunk` 的文本；子 agent 的思考与工具调用对 stdio 客户端
-    /// 没有来源归属，一并丢弃，避免污染主消息流。
-    fn capture_child_updates(&self, agent_id: &str, updates: &[SessionUpdate]) {
-        let mut buffer = self
-            .child_streams
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        buffer.capture(agent_id, updates);
-    }
-
-    /// 子 agent 收尾时把它聚合的正文作为一条消息发出。
-    fn flush_child_stream(&self, agent_id: &str) {
-        let text = {
-            let mut buffer = self
-                .child_streams
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            buffer.take(agent_id)
-        };
-        let Some(text) = text else {
-            return;
-        };
-        self.send_update(SessionUpdate::AgentMessageChunk(ContentChunk::new(
-            ContentBlock::Text(TextContent::new(text)),
-        )));
-    }
-
-    /// 兜底：取消或异常终止的子 agent 不会走到 `stopped`，结束时统一清空缓冲。
-    fn flush_all_child_streams(&self) {
-        let texts = {
-            let mut buffer = self
-                .child_streams
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            buffer.take_all()
-        };
-        for text in texts {
-            self.send_update(SessionUpdate::AgentMessageChunk(ContentChunk::new(
-                ContentBlock::Text(TextContent::new(text)),
-            )));
+    /// `subagent_update` 等自定义 update 不在 SDK 枚举里，客户端按未知值兜底解码。
+    fn send_update_value(&self, update: Value) {
+        let notif = json!({
+            "sessionId": self.session_id.0,
+            "update": update,
+        });
+        if let Err(e) = self.cx.send_notification(RoutedSessionNotification(notif)) {
+            error!(error = %e, "StdioEventSink: failed to send extension update");
         }
     }
-}
 
-/// 子 agent 流式正文的聚合缓冲：按实例累积，收尾时整段交出。
-#[derive(Default)]
-struct ChildStreamBuffer {
-    pending: std::collections::HashMap<String, String>,
-}
-
-impl ChildStreamBuffer {
-    fn capture(&mut self, agent_id: &str, updates: &[SessionUpdate]) {
-        let text: String = updates.iter().filter_map(session_update_text).collect();
-        if text.is_empty() {
+    /// 子 agent 生命周期 → `subagent_update`（客户端按未知 update 兜底解码）。
+    fn announce_child_state(&self, payload: &Value) {
+        let (Some(kind), Some(instance_id)) = (
+            payload.get("event").and_then(Value::as_str),
+            payload.get("instanceId").and_then(Value::as_str),
+        ) else {
+            return;
+        };
+        let Some((state, stop_reason)) = lifecycle_state(
+            kind,
+            payload
+                .get("isError")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        ) else {
+            return;
+        };
+        let child_session_id = self
+            .child_sessions
+            .session_id_for(&self.parent_session_id, instance_id);
+        let first = self.child_sessions.mark_announced(instance_id);
+        if state == "completed" || state == "failed" {
+            self.child_sessions.remove(instance_id);
+        }
+        if !first {
             return;
         }
-        self.pending
-            .entry(agent_id.to_string())
-            .or_default()
-            .push_str(&text);
-    }
-
-    /// 取出并清空该实例的正文；空白内容当作没有。
-    fn take(&mut self, agent_id: &str) -> Option<String> {
-        self.pending
-            .remove(agent_id)
-            .filter(|text| !text.trim().is_empty())
-    }
-
-    /// 取出所有实例的正文，按实例标识排序，保证输出顺序稳定。
-    fn take_all(&mut self) -> Vec<String> {
-        let mut ids: Vec<String> = self.pending.keys().cloned().collect();
-        ids.sort();
-        ids.into_iter().filter_map(|id| self.take(&id)).collect()
+        let update = subagent_update(&child_session_id, state, stop_reason);
+        self.send_update_value(update);
     }
 }
 
-/// 取 `AgentMessageChunk` 的文本；其他更新（思考、工具、用量）不参与聚合。
+/// 取 `AgentMessageChunk` 的文本；其他更新（思考、工具、用量）不参与路由。
 fn session_update_text(update: &SessionUpdate) -> Option<&str> {
     match update {
         SessionUpdate::AgentMessageChunk(chunk) => match &chunk.content {
@@ -338,12 +365,8 @@ impl EventSink for StdioEventSink {
     async fn push_event(&self, session_id: &str, event: &ExecutorEvent, context_window: u32) {
         if let Some(mut payload) = lifecycle_payload(session_id, event) {
             enrich_lifecycle(&mut payload, self.background_registry.as_deref());
-            // 子 agent 收尾时先交出聚合正文，再发生命周期事件。
-            if payload.get("event").and_then(|value| value.as_str()) == Some("stopped") {
-                if let Some(agent_id) = payload.get("instanceId").and_then(|value| value.as_str()) {
-                    self.flush_child_stream(agent_id);
-                }
-            }
+            // 面向标准 ACP 客户端宣告子会话状态（T3 据此建立子会话）。
+            self.announce_child_state(&payload);
             if let Err(e) = self
                 .cx
                 .send_notification(SubagentLifecycleNotification(payload))
@@ -359,10 +382,26 @@ impl EventSink for StdioEventSink {
         }
         let mapped = map_stdio_event(event, context_window);
         for m in mapped {
-            // 子 agent 的输出不逐条下发：与主 agent 正文交错会让界面断断续续，
-            // 聚合到该实例收尾时一次性发送。
+            // 子 agent 的正文以子会话 id 实时下发（客户端按 sessionId 路由进子会话），
+            // 不再与主 agent 正文交错；工具进度仍按 stdio 口径丢弃。
             if let Some(source) = m.source_agent_id.as_deref() {
-                self.capture_child_updates(source, &m.updates);
+                let child = self
+                    .child_sessions
+                    .session_id_for(&self.parent_session_id, source);
+                for update in &m.updates {
+                    if session_update_text(update).is_some() {
+                        if let Ok(value) = serde_json::to_value(update) {
+                            let mut payload = json!({ "sessionId": session_id, "update": value });
+                            reroute_to_child(&mut payload, &child);
+                            if let Err(e) = self
+                                .cx
+                                .send_notification(RoutedSessionNotification(payload))
+                            {
+                                error!(error = %e, "StdioEventSink: failed to send child update");
+                            }
+                        }
+                    }
+                }
                 continue;
             }
             for update in m.updates {
@@ -396,8 +435,6 @@ impl EventSink for StdioEventSink {
 
     async fn push_done(&self, _session_id: &str) {
         // No explicit done signal in standard ACP protocol.
-        // 没有走到 `stopped` 的子 agent（取消、异常）也要把已聚合正文交出去。
-        self.flush_all_child_streams();
     }
 }
 

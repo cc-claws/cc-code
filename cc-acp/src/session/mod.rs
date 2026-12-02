@@ -6,6 +6,7 @@
 pub mod acp_server;
 pub mod agent_pool;
 pub mod agent_runtime;
+pub mod child_session;
 pub mod command;
 pub mod event_sink;
 pub mod executor;

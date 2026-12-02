@@ -107,21 +107,30 @@ async fn test_lifecycle_is_sent_once_with_preview_and_timeout() {
         100_000,
     )
     .await;
-    let received = tokio::time::timeout(Duration::from_secs(1), client.recv())
-        .await
-        .expect("应立即收到生命周期");
-    let Some(IncomingMessage::Notification { method, params }) = received else {
-        panic!("应收到通知");
-    };
-    assert_eq!(method, "peri/subagent_lifecycle");
+    // 先收到面向标准客户端的子会话宣告，再收到 TUI 的生命周期事件。
+    let mut lifecycle = None;
+    let mut subagent_update_seen = false;
+    for _ in 0..2 {
+        let Ok(received) = tokio::time::timeout(Duration::from_secs(1), client.recv()).await else {
+            break;
+        };
+        let Some(IncomingMessage::Notification { method, params }) = received else {
+            continue;
+        };
+        if method == "session/update" && params["update"]["sessionUpdate"] == "subagent_update" {
+            subagent_update_seen = true;
+            assert_eq!(
+                params["update"]["state"]["state"], "running",
+                "子会话应宣告 running"
+            );
+        } else if method == "peri/subagent_lifecycle" {
+            lifecycle = Some(params);
+        }
+    }
+    let params = lifecycle.expect("应收到 peri/subagent_lifecycle");
     assert_eq!(params["taskPreview"], "查询武汉天气");
     assert_eq!(params["timeoutSecs"], 3600);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(25), client.recv())
-            .await
-            .is_err(),
-        "生命周期不应再走第二条通道"
-    );
+    assert!(subagent_update_seen, "应同时宣告标准子会话状态");
 }
 
 #[tokio::test]

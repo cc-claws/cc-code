@@ -322,6 +322,9 @@ pub(crate) fn infer_tool_kind(name: &str) -> ToolKind {
         "Read" => ToolKind::Read,
         "Write" | "Edit" => ToolKind::Edit,
         "Bash" => ToolKind::Execute,
+        // 子 agent 本身不是文件改动（没有路径），但会执行任务并可能改文件：
+        // 映射成 Execute 让审批策略走「非只读、需询问」分支，而不是降到 other。
+        "Agent" | "Task" => ToolKind::Execute,
         "Grep" | "Glob" => ToolKind::Search,
         "WebFetch" | "WebSearch" => ToolKind::Fetch,
         _ => ToolKind::Other,
