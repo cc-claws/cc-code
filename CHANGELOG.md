@@ -4,6 +4,64 @@ Perihelion Agent 版本变更记录。
 
 ---
 
+## v0.6.312 — 2026-12-03
+
+### Features
+
+- **Peri 专用子代理在 T3 Code 显示为独立任务卡（#1136）**：T3 Code 的通用 ACP 客户端可经 `model_config` 把代理选择传给委派线程，此前该选择无处落地，专用代理与普通子代理在客户端看来毫无区别。现 `cc-acp/src/session/subagent_profile.rs` 新增 ACP 会话配置项 `cc_code_subagent_profile`，选中代理时以 `agent:<id>` 形式下发；`profile_value` 对 id 做三重校验（`is_safe_agent_id`、首段必须为 `Component::Normal`、禁止控制字符）以防路径穿越。委派请求携带所选 profile，并在任务正文写入 `[cc-code subagent profile]` 头，服务端据此校验 T3 转发的正文与已选代理一致，防止串档。`cc-tui/src/acp_stdio.rs` 通过握手与会话选项管理代理配置，将选择限定在目标会话，不串到其他会话。`cc-middlewares/src/subagent/tool/{build_agent,define}.rs` 抽出共享的代理定义解析与执行器构建，原生权限判定与生命周期 hook 保持不变。**未覆盖**：该分支尚未做人工审计，行为语义与边界条件仍待复核。
+
+---
+
+## v0.6.311 — 2026-12-03
+
+### Fixes
+
+- **接入 T3 Code 子 agent 委派与结果回传（#1135）**：T3 Code 的通用 ACP 接入会遗漏 Peri 子 agent 的任务过程，父回合结束后也可能收不到结论。现 `cc-acp` 与 `cc-tui` 在 ACP 握手及会话生命周期中接入 T3 的会话级 MCP，常规子 agent 通过 `delegate_task` 创建可展开子任务；`child_session.rs`、`event_sink.rs` 按客户端能力发送子会话正文、工具关联与结束状态，补齐成功、失败、取消三种协议回传。`cc-middlewares` 以原样的可执行文件路径与参数启动 MCP，并为无子会话能力的客户端在原工具调用中回传最终结果。效果是 T3 Code 原生子任务独立展示工具过程与完成状态，并在完成时唤醒主线程；Peri 专用角色与执行选项仍由原执行器处理。验证：本地 ACP 库测试 315 项通过，同轮回传回归与 Windows 构建通过，并用原版 T3 隔离联调验证了任务投影与完成唤醒。
+
+---
+
+## v0.6.310 — 2026-12-03
+
+### Fixes
+
+- **stdio 会话接线 cwd 句柄，失败回合不再被记成成功（#1134）**：T3 Code 经 `acp` 子命令（stdio）接入时有两个协议层缺口。其一，`EnterWorktree` 切换的会话目录没有共享给 `AgentPool`，下一轮构建 agent 时会退回 `session/new` 时的初始目录；现 `cc-tui/src/acp_stdio.rs` 的 `SessionInfo` 增加 `session_cwd` 句柄，`acp_stdio_subagent.rs` 每轮从句柄取当前 cwd 写入 `AgentPool`。其二，agent 内部失败（LLM / 工具链异常）仍以 `end_turn` 返回，客户端只能把这一轮显示成「完成」；现抽出 `turn_completion`，失败返回 `TurnCompletion::Failed`，`PromptResult` 增加 `failure` 字段携带原因，prompt 响应对 Failed 回 JSON-RPC `internal_error`（-32603）。仅影响 stdio ACP 会话，TUI 内嵌路径（`acp_server`）行为不变；取消与迭代上限仍走各自的 `StopReason`。另补齐 `acp_stdio_resume_test.rs` 测试构造点的 `session_cwd` 字段——上一提交后 `cargo check` 不编译 test target，CI 编译测试时才暴露 `missing field`。
+
+---
+
+## v0.6.309 — 2026-12-03
+
+### Features
+
+- **后台 bash 在客户端显示为可读摘要并标记 monitor（#1132）**：`run_in_background` 返回的是写给模型看的协议文本 `<background-task-started><task-id>..</task-id><command>..</command><output>..</output></background-task-started>`，ACP 客户端照原样渲染，用户在界面上看到的是一长串标签，且这条命令被当成「已结束的命令」而非「仍在运行的后台任务」。T3 的后台面板由 flavor 钩子驱动，生产代码里没有任何 flavor 实现，属预留接口、agent 侧无法注册；但面板 kind 的判定依赖 agent 可控字段——`case "command_execution": kind: item.monitor === true ? "monitor" : "command"`，而 `monitor` 来自 `rawInput.variant`，这条路径可用。现后台 bash 的 `rawInput` 注入 `variant="monitor"`，启动 XML 摘要成可读文本（命令 / 任务 id / 输出路径）并**保持字符串形态**——任务只是刚启动，不能谎报 `exitCode`；前台 bash 仍转成 `{type:"bash", output, exitCode}`。改动仅在 stdio 出站（`normalize_tool_payload`），TUI 走 `session_update_payload` 不经归一，且 TUI 自身要解析这段 XML 渲染后台任务卡片，故清理只发生在客户端路径，并以 `test_tui_path_keeps_raw_background_xml` 锁死 TUI 拿到未清理原文。验证：`cargo test -p cc-acp --lib subagent_protocol` 21 项通过（新增 5 项）。
+
+---
+
+## v0.6.308 — 2026-12-02
+
+### Fixes
+
+- **审批失败时保留客户端错误载荷，便于定位（#1131）**：客户端把真实成因放在 ACP error 的 `data` 字段里（T3 的 handler 内部抛错会被包成 `internalError`，cause/detail 都在 `data`），而 `AcpError` 的 `Display` 只输出 code 和 message，broker 又只打印 `Display`，于是「ACP request handler failed」之后最关键的那条线索被静默丢弃，排障只能靠猜。现新增 `describe_acp_error`，把 code + message + data（截断）拼成一行；transport 错误分支同时带上 `session_id` / `tool_call_id` / `tool_name`，便于把失败请求与具体工具调用对上；响应解析失败时一并打印原始响应；拒绝理由也使用同一份描述，让模型能看到失败原因而不只是「失败」。顺带修掉 `truncate_for_log` 按字符边界截断——`&s[..n]` 对 CJK 会 panic。补 3 个单测：data 载荷保留、无 data 时不产生空尾巴、CJK 截断安全。验证：`cargo test -p cc-acp --lib broker` 8 项通过。
+
+---
+
+## v0.6.307 — 2026-12-02
+
+### Fixes
+
+- **工具调用补发程序名 `name`，修复 T3 无法识别子 agent（#1130）**：对照 T3 源码细查所有工具后发现的致命缺口——#1129 的子会话方案在 T3 里实际不生效。T3 判定子 agent 用的是 `tool.data.name`（`extractClaudeSubagentUpdate` 中 `if (tool.data.name !== "Agent" && tool.data.name !== "Task") return`），而非 title；`name` 是 ACP spec 的 UNSTABLE 可选字段，依赖的 `agent-client-protocol-schema` 0.12 结构里没有它，序列化时根本不会出现（实测抓包只有 kind/rawInput/sessionUpdate/status/title/toolCallId 六个字段）。后果是 `extractSubagentUpdate` 恒返回 `undefined`，Agent 退化成普通工具卡片，#1129 新增的 `subagent_update` 也就没有归属对象。现 `session_update_payload` 对 `tool_call` / `tool_call_update` 补发 `name`（取 title），已带 name 时不覆盖；`Agent`/`Task` 的 kind 由 `Execute` 改为默认（序列化省略）——T3 靠 name 识别子会话不看 kind，而 `Execute` 会让不认识 name 的客户端把 Agent 渲染成 input 为空的命令卡片，审批判定不受影响（Other 同样不属于 `isAcpReadKind`）。
+
+- **修正 Grep / Bash / WebSearch 的 ACP 出站形状（#1130）**：细查后剩余的三类不兼容，全部只改 ACP 出站报文，不影响 TUI 与工具本身。Grep：上下文行 `path:12-: text` / `path:12+: text` 不匹配客户端任何行格式，会让 `parseGrepOutput` 整段 `return undefined`、结果退化成纯文本，出站前抹掉分隔符归一成 `path:12: text`。Bash：`rawOutput` 是纯文本，客户端 `commandExitCode` 取不到值、失败命令没有退出码徽标，出站前转成 `{type:"bash", output, exitCode}`，退出码从 `[Exit code: N]` / `[Command completed with exit code N]` 解析。WebSearch：kind 原为 `fetch`，客户端 `case "fetch"` 会把 query 当成结果 URL 画出指向搜索词的伪链接，改为 `kind=search` 并补 `rawInput.variant="web_search"`。Glob 曾一并改为 Other，但因撞上 `test_tool_start_infer_tool_kind_variants` 自 #333 起锁定的 `Glob => Search` 约定而回退——该变更影响面超出必要范围，T3 对文件清单虽降级为单条 preview 但内容仍可读。另将形状归一化拆到 `client_session_update_payload`，仅由 `StdioEventSink` 调用，避免 Bash 的 `rawOutput` 在 TUI 路径上从字符串变成结构化对象。验证：`cargo test -p cc-acp --lib` 302 项全过。
+
+---
+
+## v0.6.306 — 2026-12-02
+
+### Features
+
+- **子 agent 暴露为标准 ACP 子会话，Agent 工具补 kind（#1129）**：T3 / Zed 只有收到 `subagent_update` 通知并拿到 `childSessionId` 才会为子 agent 建立独立会话（可展开完整对话），此前子 agent 内容只走 `peri/*` 私有通道，标准客户端无从归属。现新增 `ChildSessionRegistry`：`instance_id` 到子会话 id 的稳定映射，id 由父会话派生（`<parent>-sub-<instance>`），终态释放，重复宣告折叠为一次；生命周期 `started`/`stopped` 翻译为 `subagent_update` 通知（running/completed/failed），客户端按未知 `sessionUpdate` 兜底解码，无需能力协商。`TransportEventSink`（TUI）与 `StdioEventSink`（cc-code acp / T3）两条路径都接入，子 agent 的 `agent_message_chunk` 实时以子会话 `sessionId` 下发；`StdioEventSink` 的 `ChildStreamBuffer` 聚合缓冲随之删除——原来收尾一次性发正文是因为客户端无法归属来源，按子会话路由后实时下发即可。`_peri.sourceAgentId` 元数据保留，本地 TUI 路由不受影响。另 `infer_tool_kind` 给 `Agent`/`Task` 映射 `Execute`——子 agent 会执行任务并可能改文件，缺失 kind 时客户端回落 `other`，审批策略无法区分只读与执行。验证：`cargo test -p cc-acp --lib` 292 项全过（新增 child_session 7 项），并用 `cc-code acp` 真实进程驱动子 agent 端到端确认 `subagent_update` 发出。
+
+---
+
 ## v0.6.304 — 2026-12-02
 
 ### Fixes
