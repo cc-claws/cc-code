@@ -602,11 +602,17 @@ pub async fn run_acp_stdio(cwd: String) -> anyhow::Result<()> {
     if !global_hooks.is_empty() {
         hook_groups.push(global_hooks);
     }
-    let project_hooks = cc_middlewares::hooks::loader::load_settings_project_hooks(&cwd);
+    // 项目级配置只存在于仓库根，而 ACP 客户端传入的启动目录未必就是仓库根
+    // （T3 Code 在多数会话传的是用户主目录）。按 cwd 向上找最近的 `.git`
+    // 作为项目根，否则 `<cwd>/.claude/settings.json` 会读成主目录下的全局配置，
+    // 表现为"项目 hook 从未加载"。
+    let project_root = cc_acp::session::project_context::project_root(&cwd);
+    let project_root = project_root.to_string_lossy();
+    let project_hooks = cc_middlewares::hooks::loader::load_settings_project_hooks(&project_root);
     if !project_hooks.is_empty() {
         hook_groups.push(project_hooks);
     }
-    let local_hooks = cc_middlewares::hooks::loader::load_settings_local_hooks(&cwd);
+    let local_hooks = cc_middlewares::hooks::loader::load_settings_local_hooks(&project_root);
     if !local_hooks.is_empty() {
         hook_groups.push(local_hooks);
     }

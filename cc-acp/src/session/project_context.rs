@@ -45,11 +45,29 @@ pub fn project_mcp_pool(
     (pool, rx)
 }
 
-/// plugin/global hook 仍沿用传入快照，项目 hook 则只从当前 session cwd 读取。
+/// 会话 cwd 可能不是仓库根目录（ACP 客户端传入的启动目录由客户端决定，
+/// 例如用户主目录），项目级 `.claude/settings.json` 却只存在于仓库根。
+/// 从 cwd 向上找到最近的含 `.git` 的目录作为项目根，找不到则退回 cwd。
+///
+/// `.git` 既可能是目录（普通克隆），也可能是文件（worktree / submodule），
+/// 两者都算项目根。
+pub fn project_root(cwd: &str) -> PathBuf {
+    let start = Path::new(cwd);
+    for dir in start.ancestors() {
+        if dir.join(".git").exists() {
+            return dir.to_path_buf();
+        }
+    }
+    start.to_path_buf()
+}
+
+/// plugin/global hook 仍沿用传入快照，项目 hook 则只从当前 session 的项目根读取。
 pub fn project_hook_groups(
     groups: Vec<Vec<RegisteredHook>>,
     cwd: &str,
 ) -> Vec<Vec<RegisteredHook>> {
+    let root = project_root(cwd);
+    let root = root.to_string_lossy();
     let mut groups: Vec<Vec<_>> = groups
         .into_iter()
         .map(|group| {
@@ -60,7 +78,7 @@ pub fn project_hook_groups(
         })
         .filter(|group: &Vec<_>| !group.is_empty())
         .collect();
-    let local = cc_middlewares::hooks::loader::load_settings_local_hooks(cwd);
+    let local = cc_middlewares::hooks::loader::load_settings_local_hooks(&root);
     if !local.is_empty() {
         groups.push(local);
     }
