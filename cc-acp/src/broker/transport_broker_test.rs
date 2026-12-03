@@ -178,6 +178,91 @@ async fn test_question_ids_are_trimmed_for_the_wire() {
 }
 
 #[tokio::test]
+async fn test_question_form_shows_header_and_question_separately() {
+    let (broker, transport) = broker(serde_json::json!({
+        "action": "accept",
+        "content": {"plan": "A"}
+    }));
+
+    broker
+        .request(InteractionContext::Questions {
+            requests: vec![question("plan", true)],
+        })
+        .await;
+
+    let sent = transport.sent_methods();
+    let props = &sent[0].1["requestedSchema"]["properties"];
+    // 客户端把 title 渲染成问题正文、description 渲染成说明；缺了任何一个，
+    // 用户就只能看到 header，或者干脆看不到卡片。
+    assert_eq!(props["plan"]["title"], "方案");
+    assert_eq!(props["plan"]["description"], "用哪个方案？");
+    assert_eq!(
+        props["plan"]["type"], "string",
+        "单选题必须是可解析的字符串属性，否则整张表单被静默 decline"
+    );
+    // 单选答案需要一条自由文本出路，客户端据此把自定义回答折进同一张卡片。
+    assert!(
+        props.get("plan__other").is_some(),
+        "单选题应附带 `__other` 文本字段，实际属性: {props}"
+    );
+}
+
+#[tokio::test]
+async fn test_multi_select_and_text_questions_have_no_companion() {
+    let (broker, transport) = broker(serde_json::json!({
+        "action": "accept",
+        "content": {}
+    }));
+
+    let mut multi = question("colors", true);
+    multi.multi_select = true;
+    broker
+        .request(InteractionContext::Questions {
+            requests: vec![multi, question("notes", false)],
+        })
+        .await;
+
+    let sent = transport.sent_methods();
+    let props = &sent[0].1["requestedSchema"]["properties"];
+    assert!(props.get("colors__other").is_none(), "多选不附伴随字段");
+    assert_eq!(props["colors"]["title"], "方案");
+    assert!(
+        props.get("notes__other").is_none(),
+        "纯文本题本身就是自由输入"
+    );
+    assert_eq!(props["notes"]["title"], "方案");
+    assert_eq!(props["notes"]["description"], "用哪个方案？");
+}
+
+#[tokio::test]
+async fn test_custom_answer_wins_over_the_selected_option() {
+    let (broker, _transport) = broker(serde_json::json!({
+        "action": "accept",
+        "content": {"plan": "A", "plan__other": "用 B 方案"}
+    }));
+
+    let response = broker
+        .request(InteractionContext::Questions {
+            requests: vec![question("plan", true)],
+        })
+        .await;
+
+    match response {
+        InteractionResponse::Answers(answers) => {
+            assert_eq!(answers.len(), 1);
+            assert_eq!(answers[0].id, "plan");
+            assert_eq!(
+                answers[0].text.as_deref(),
+                Some("用 B 方案"),
+                "用户键入的自定义回答必须覆盖主字段里的选项值"
+            );
+            assert!(answers[0].selected.is_empty());
+        }
+        other => panic!("预期 Answers，实际: {other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn test_question_answer_maps_back_to_original_id() {
     let (broker, _transport) = broker(serde_json::json!({
         "action": "accept",

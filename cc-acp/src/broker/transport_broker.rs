@@ -136,37 +136,45 @@ impl AcpTransportBroker {
         // 客户端按原样比较 id 与 trim 后的值，带首尾空格的 id 会让**整张表单**解析失败
         // 并被直接 decline。这里统一用 trim 后的 id 下发，回填时再映射回原始 id。
         let mut wire_ids: Vec<String> = Vec::with_capacity(requests.len());
+        // 选项题的 `<id>__other` 伴随字段，答案落在这里就说明用户选了自定义输入。
+        let mut companions: Vec<Option<String>> = Vec::with_capacity(requests.len());
 
         for q in &requests {
             let wire_id = unique_question_id(&q.id, wire_ids.len(), &wire_ids);
             wire_ids.push(wire_id.clone());
-            if q.multi_select && !q.options.is_empty() {
-                let options: Vec<EnumOption> = q
-                    .options
-                    .iter()
-                    .map(|o| EnumOption::new(&o.label, &o.label))
-                    .collect();
-                let prop = MultiSelectPropertySchema::titled(options)
-                    .title(q.header.clone())
-                    .description(q.question.clone());
-                schema = schema.property(&wire_id, prop, false);
-            } else if !q.options.is_empty() {
-                let options: Vec<EnumOption> = q
-                    .options
-                    .iter()
-                    .map(|o| EnumOption::new(&o.label, &o.label))
-                    .collect();
+            if q.options.is_empty() {
+                companions.push(None);
                 let prop = StringPropertySchema::new()
-                    .one_of(options)
-                    .title(q.header.clone())
-                    .description(q.question.clone());
+                    .title(question_title(q))
+                    .description(question_body(q));
                 schema = schema.property(&wire_id, prop, false);
-            } else {
-                let prop = StringPropertySchema::new()
-                    .title(q.header.clone())
-                    .description(q.question.clone());
-                schema = schema.property(&wire_id, prop, false);
+                continue;
             }
+            let options: Vec<EnumOption> = q
+                .options
+                .iter()
+                .map(|o| EnumOption::new(&o.label, &o.label))
+                .collect();
+            if q.multi_select {
+                // 多选客户端无法在一次回答里同时给出选项和自由文本，保持原样。
+                companions.push(None);
+                let prop = MultiSelectPropertySchema::titled(options)
+                    .title(question_title(q))
+                    .description(question_body(q));
+                schema = schema.property(&wire_id, prop, false);
+                continue;
+            }
+            let prop = StringPropertySchema::new()
+                .one_of(options)
+                .title(question_title(q))
+                .description(question_body(q));
+            schema = schema.property(&wire_id, prop, false);
+            // 单选题配一个伴随文本字段，客户端据此把“自定义回答”折叠进同一张卡片：
+            // 否则 `title` 会被当成问题正文渲染（截图上就是 header + 原始 JSON），
+            // 而用户点选项后答复会变成空串——表单被客户端解析失败并静默 decline。
+            let companion = format!("{wire_id}__other");
+            schema = schema.property(&companion, StringPropertySchema::new(), false);
+            companions.push(Some(companion));
         }
 
         let scope = ElicitationSessionScope::new(self.session_id.clone());
@@ -190,8 +198,11 @@ impl AcpTransportBroker {
                         let content = accept.content.unwrap_or_default();
                         let answers: Vec<QuestionAnswer> = requests
                             .into_iter()
-                            .zip(wire_ids)
-                            .map(|(q, wire_id)| map_elicitation_answer(q, &wire_id, &content))
+                            .zip(wire_ids.iter().zip(companions.iter()))
+                            .map(|(q, (wire_id, companion))| {
+                                let answer = map_elicitation_answer(q, wire_id, &content);
+                                merge_custom_answer(answer, &content, companion.as_deref())
+                            })
                             .collect();
                         InteractionResponse::Answers(answers)
                     }
@@ -249,6 +260,27 @@ fn map_permission_response(resp: RequestPermissionResponse) -> ApprovalDecision 
     }
 }
 
+/// 表单里显示的短标题：`header` 是模型给的 UI Tab 名（≤12 字符），正文另有字段承载。
+fn question_title(q: &QuestionItem) -> String {
+    let header = q.header.trim();
+    if header.is_empty() {
+        q.question.trim().to_string()
+    } else {
+        header.to_string()
+    }
+}
+
+/// 表单里显示的问题正文。缺了它客户端会回落到整张表单的通用提示语，
+/// 用户就只能看到一个光秃秃的 `header`。
+fn question_body(q: &QuestionItem) -> String {
+    let question = q.question.trim();
+    if question.is_empty() {
+        question_title(q)
+    } else {
+        question.to_string()
+    }
+}
+
 /// 客户端应答以 `wire_id` 为键，回填时仍还原成上游原始 id。
 fn map_elicitation_answer(
     q: QuestionItem,
@@ -290,6 +322,30 @@ fn map_elicitation_answer(
         id: q.id,
         selected,
         text,
+    }
+}
+
+/// 单选答案归一：客户端把用户键入的自定义回答写在 `<id>__other` 伴随字段里，
+/// 主字段此时装的是选项值或标题，要丢掉以免两段内容混进同一条回答。
+fn merge_custom_answer(
+    answer: QuestionAnswer,
+    content: &std::collections::BTreeMap<String, ElicitationContentValue>,
+    companion: Option<&str>,
+) -> QuestionAnswer {
+    let Some(custom) = companion
+        .and_then(|id| content.get(id))
+        .and_then(|value| match value {
+            ElicitationContentValue::String(text) => Some(text.trim().to_string()),
+            _ => None,
+        })
+        .filter(|text| !text.is_empty())
+    else {
+        return answer;
+    };
+    QuestionAnswer {
+        id: answer.id,
+        selected: Vec::new(),
+        text: Some(custom),
     }
 }
 
