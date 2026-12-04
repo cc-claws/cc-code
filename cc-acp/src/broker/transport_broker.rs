@@ -13,7 +13,7 @@ use cc_agent::interaction::{
     ApprovalDecision, ApprovalItem, InteractionContext, InteractionResponse, QuestionAnswer,
     QuestionItem, UserInteractionBroker,
 };
-use std::sync::Arc;
+use std::{fmt::Display, future::Future, sync::Arc};
 
 use crate::event::mapper::{file_change_path, infer_tool_kind};
 use crate::transport::types::AcpError;
@@ -43,7 +43,12 @@ impl UserInteractionBroker for AcpTransportBroker {
     async fn request(&self, context: InteractionContext) -> InteractionResponse {
         match context {
             InteractionContext::Approval { items } => self.handle_approval(items).await,
-            InteractionContext::Questions { requests } => self.handle_questions(requests).await,
+            InteractionContext::Questions { requests } => {
+                Self::request_questions(&self.session_id, requests, |method, params| {
+                    self.transport.send_request(method, params)
+                })
+                .await
+            }
         }
     }
 }
@@ -130,7 +135,16 @@ impl AcpTransportBroker {
         InteractionResponse::Decisions(decisions)
     }
 
-    async fn handle_questions(&self, requests: Vec<QuestionItem>) -> InteractionResponse {
+    /// 供 ACP 服务端和 stdio 共用提问表单与答复映射。
+    pub async fn request_questions<F, E>(
+        session_id: &SessionId,
+        requests: Vec<QuestionItem>,
+        send_request: impl FnOnce(&'static str, serde_json::Value) -> F,
+    ) -> InteractionResponse
+    where
+        F: Future<Output = Result<serde_json::Value, E>>,
+        E: Display,
+    {
         // Build an elicitation form schema from the questions
         let mut schema = ElicitationSchema::new();
         // 客户端按原样比较 id 与 trim 后的值，带首尾空格的 id 会让**整张表单**解析失败
@@ -177,7 +191,7 @@ impl AcpTransportBroker {
             companions.push(Some(companion));
         }
 
-        let scope = ElicitationSessionScope::new(self.session_id.clone());
+        let scope = ElicitationSessionScope::new(session_id.clone());
         let form_mode = ElicitationFormMode::new(scope, schema);
         let request =
             CreateElicitationRequest::new(form_mode, "Please provide the requested information");
@@ -187,11 +201,7 @@ impl AcpTransportBroker {
         // Inject description into each option's JSON so the TUI can read it.
         inject_option_descriptions(&mut params, &requests, &wire_ids);
 
-        match self
-            .transport
-            .send_request("elicitation/create", params)
-            .await
-        {
+        match send_request("elicitation/create", params).await {
             Ok(response) => match serde_json::from_value::<CreateElicitationResponse>(response) {
                 Ok(resp) => match resp.action {
                     ElicitationAction::Accept(accept) => {
@@ -400,7 +410,8 @@ fn describe_acp_error(error: &AcpError) -> String {
     text
 }
 
-fn empty_answers(requests: Vec<QuestionItem>) -> Vec<QuestionAnswer> {
+/// 为每道问题保留原始 id，供取消和不支持表单的客户端回填。
+pub fn empty_answers(requests: Vec<QuestionItem>) -> Vec<QuestionAnswer> {
     requests
         .into_iter()
         .map(|q| QuestionAnswer {

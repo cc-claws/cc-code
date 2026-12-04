@@ -2,6 +2,69 @@
 
 use super::*;
 
+#[tokio::test]
+async fn test_stdio_questions_wait_for_compatible_client_answer() -> anyhow::Result<()> {
+    use agent_client_protocol::{Agent, Channel};
+    use cc_agent::interaction::{
+        InteractionContext, InteractionResponse, QuestionItem, QuestionOption,
+        UserInteractionBroker,
+    };
+    use serde_json::json;
+    let (agent_channel, client_channel) = Channel::duplex();
+    let client = Client
+        .builder()
+        .on_receive_request(
+            async |request: UntypedMessage, responder, _cx| {
+                assert_eq!(request.method, "elicitation/create");
+                assert_eq!(request.params["sessionId"], "session-1");
+                assert_eq!(request.params["mode"], "form");
+                let properties = &request.params["requestedSchema"]["properties"];
+                assert_eq!(properties["mood"]["title"], "今日心情");
+                assert_eq!(properties["mood"]["description"], "今天心情如何？");
+                assert_eq!(properties["mood"]["oneOf"][0]["description"], "状态积极");
+                assert_eq!(properties["mood__other"]["type"], "string");
+                responder.respond(json!({"action": "accept", "content": {"mood": "很不错"}}))
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .connect_to(client_channel);
+    let agent = Agent.builder().connect_with(agent_channel, async |cx| {
+        let questions = InteractionContext::Questions {
+            requests: vec![QuestionItem {
+                id: "mood".to_string(),
+                question: "今天心情如何？".to_string(),
+                header: "今日心情".to_string(),
+                options: vec![QuestionOption {
+                    label: "很不错".to_string(),
+                    description: Some("状态积极".to_string()),
+                }],
+                multi_select: false,
+            }],
+        };
+        let unsupported = AcpPermissionBroker::new(cx.clone(), "session-1".into(), false);
+        assert!(matches!(
+            unsupported.request(questions.clone()).await,
+            InteractionResponse::Answers(answers)
+                if answers[0].text.as_deref() == Some("")
+        ));
+        let supported = AcpPermissionBroker::new(cx, "session-1".into(), true);
+        Ok(supported.request(questions).await)
+    });
+    let response = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::select! {
+            result = agent => result,
+            result = client => panic!("客户端在答复前断开: {result:?}"),
+        }
+    })
+    .await??;
+    assert!(matches!(
+        response,
+        InteractionResponse::Answers(answers)
+            if answers.len() == 1 && answers[0].text.as_deref() == Some("很不错")
+    ));
+    Ok(())
+}
+
 /// 取出 peri 文本块内容，非文本块直接 panic。
 fn peri_block_text(block: &PeriContentBlock) -> String {
     match block {
