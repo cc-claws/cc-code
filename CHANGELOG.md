@@ -4,6 +4,14 @@ Perihelion Agent 版本变更记录。
 
 ---
 
+## v0.6.313 — 2026-12-04
+
+### Fixes
+
+- **修复 T3 Code 通过 ACP stdio 使用 `AskUserQuestion` 时无法选择选项（#1142）**。`cc-code acp` 现在读取客户端声明的表单能力，复用 ACP 提问表单和答案映射，经 `elicitation/create` 等待选择或自定义答案。未声明表单能力的客户端沿用空答案回退。模拟客户端回归用例覆盖单选答复和回退，Linux、macOS、Windows CI 均通过。
+
+---
+
 ## v0.6.312 — 2026-12-03
 
 ### Features
