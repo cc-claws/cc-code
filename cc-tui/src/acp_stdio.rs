@@ -9,7 +9,8 @@ use agent_client_protocol::schema::{
     SessionNotification, SessionUpdate, TextContent, ToolCall, ToolCallStatus, ToolCallUpdate,
     ToolCallUpdateFields,
 };
-use agent_client_protocol::{Client, ConnectionTo};
+use agent_client_protocol::{Client, ConnectionTo, UntypedMessage};
+use cc_acp::broker::{empty_answers, AcpTransportBroker};
 use cc_acp::session::{
     subagent_profile,
     subagent_protocol::{RoutedCancelNotification, RoutedInitializeRequest, RoutedPromptRequest},
@@ -69,6 +70,7 @@ struct StdioContext {
 struct StdioClientCapabilities {
     subagents: bool,
     t3_code: bool,
+    form_elicitation: bool,
 }
 
 impl StdioContext {
@@ -340,13 +342,11 @@ fn apply_stdio_model_selection(
 /// ACP stdio 模式的权限 broker：把工具审批请求转发给 IDE 客户端
 /// （`session/request_permission`），由用户在编辑器里点允许/拒绝。
 ///
-/// 替代之前的 `StdioBroker`（直接放行所有请求）：fail-open 的默认行为让
-/// ACP 客户端永远收不到审批请求，HITL 名存实亡。
+/// 也通过 `elicitation/create` 将工具提问交给支持表单的客户端。
 struct AcpPermissionBroker {
-    /// 到 IDE 客户端的连接（发 `session/request_permission` 用）
     cx: ConnectionTo<Client>,
-    /// 当前 ACP 会话 id
     session_id: AcpSessionId,
+    form_elicitation: bool,
 }
 
 impl AcpPermissionBroker {
@@ -356,8 +356,12 @@ impl AcpPermissionBroker {
     const REJECT_ONCE: &'static str = "reject-once";
     const REJECT_ALWAYS: &'static str = "reject-always";
 
-    fn new(cx: ConnectionTo<Client>, session_id: AcpSessionId) -> Self {
-        Self { cx, session_id }
+    fn new(cx: ConnectionTo<Client>, session_id: AcpSessionId, form_elicitation: bool) -> Self {
+        Self {
+            cx,
+            session_id,
+            form_elicitation,
+        }
     }
 
     /// 发给客户端的四个标准选项
@@ -499,7 +503,7 @@ impl cc_agent::interaction::UserInteractionBroker for AcpPermissionBroker {
         &self,
         context: cc_agent::interaction::InteractionContext,
     ) -> cc_agent::interaction::InteractionResponse {
-        use cc_agent::interaction::{InteractionContext, InteractionResponse, QuestionAnswer};
+        use cc_agent::interaction::{InteractionContext, InteractionResponse};
         match context {
             InteractionContext::Approval { items } => {
                 // ACP 的 request_permission 是单工具调用粒度的，逐项询问客户端
@@ -510,17 +514,23 @@ impl cc_agent::interaction::UserInteractionBroker for AcpPermissionBroker {
                 InteractionResponse::Decisions(decisions)
             }
             InteractionContext::Questions { requests } => {
-                // stdio 下暂无向用户提问的通道，保持原有行为：返回空答案
-                InteractionResponse::Answers(
-                    requests
-                        .into_iter()
-                        .map(|q| QuestionAnswer {
-                            id: q.id,
-                            selected: vec![],
-                            text: Some(String::new()),
-                        })
-                        .collect(),
+                if !self.form_elicitation {
+                    return InteractionResponse::Answers(empty_answers(requests));
+                }
+                // SDK 尚无该方法的请求类型。保留表单 JSON 中补充的选项说明。
+                AcpTransportBroker::request_questions(
+                    &self.session_id,
+                    requests,
+                    |method, params| {
+                        self.cx
+                            .send_request(UntypedMessage {
+                                method: method.to_owned(),
+                                params,
+                            })
+                            .block_task()
+                    },
                 )
+                .await
             }
         }
     }
@@ -716,6 +726,10 @@ pub async fn run_acp_stdio(cwd: String) -> anyhow::Result<()> {
                             t3_code: request.client_info.is_some_and(|info| {
                                 matches!(info.name.as_str(), "t3-code" | "t3-code-provider-test" | "t3-code-session-manager")
                             }),
+                            form_elicitation: request
+                                .client_capabilities
+                                .elicitation
+                                .is_some_and(|capabilities| capabilities.form.is_some()),
                         },
                         Err(error) => return responder.respond_with_error(
                             agent_client_protocol::Error::invalid_params().data(error.to_string()),
